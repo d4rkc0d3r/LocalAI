@@ -890,10 +890,8 @@ function breakdownGrid(d, metric) {
         '<span class="lbl">output</span><span class="val">' + fmtHms(c.o) + '</span>' +
         '<span class="lbl">output share</span><span class="val">' + share.toFixed(1) + "%</span>";
     }
-    return '<span class="lbl">input</span><span class="val">' + fmtHms(c.p) + '</span>' +
-      '<span class="lbl">input</span><span class="val">€' + ((c.p * PWR.pref) / 3.6e9 * PWR.price).toFixed(4) + '</span>' +
-      '<span class="lbl">output</span><span class="val">' + fmtHms(c.o) + '</span>' +
-      '<span class="lbl">output</span><span class="val">€' + ((c.o * PWR.gen) / 3.6e9 * PWR.price).toFixed(4) + '</span>';
+    return '<span class="lbl">in</span><span class="val">' + fmtHms(c.p) + ' · €' + ((c.p * PWR.pref) / 3.6e9 * PWR.price).toFixed(4) + '</span>' +
+      '<span class="lbl">out</span><span class="val">' + fmtHms(c.o) + ' · €' + ((c.o * PWR.gen) / 3.6e9 * PWR.price).toFixed(4) + '</span>';
   }
   const c = d || { c: 0, i: 0, o: 0 };
   const vals = metric === "luna"
