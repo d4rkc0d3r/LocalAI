@@ -180,6 +180,8 @@ still waiting on those native q8_0 in flash attention prs to get merged
 
 inkling compute buffer fix got merged. dspark ubatch 64 entry is now 17.28 GiB. with default ubatch of 512 its still quite chonky at 18.91 GiB so using 256 for now
 
+switch inkling top-k to 64. disabled top-k is what made probabilistic spec decode so very slow. with top-k 64 its faster than greedy.
+
 ### KV Cache Quant
 * https://www.reddit.com/r/LocalLLaMA/comments/1mhlj69/whats_the_verdict_on_using_quantized_kv_cache/n71q12e/
 * https://www.reddit.com/r/LocalLLaMA/comments/1tp9d1w/kv_cache_quant_benchmarks_q5_q6_are_underrated/
