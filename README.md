@@ -182,6 +182,8 @@ inkling compute buffer fix got merged. dspark ubatch 64 entry is now 17.28 GiB. 
 
 switch inkling top-k to 64. disabled top-k is what made probabilistic spec decode so very slow. with top-k 64 its faster than greedy.
 
+qwen4 35B A3B is here. couple gb of lazy loaded ple file, works fine even on sata ssd. should do an experiment with it fully loaded into ram for comparison. its quite big in vram: UD-IQ3_S is 20.7 GiB at 131k q8_0 ctx. without MTP 19.45 GiB but obviously I want the MTP. quick test was ~85 tps without and ~110 tps with MTP.
+
 ### KV Cache Quant
 * https://www.reddit.com/r/LocalLLaMA/comments/1mhlj69/whats_the_verdict_on_using_quantized_kv_cache/n71q12e/
 * https://www.reddit.com/r/LocalLLaMA/comments/1tp9d1w/kv_cache_quant_benchmarks_q5_q6_are_underrated/

@@ -1,5 +1,6 @@
 | Model | Context | K | V | UBatch | Vision | Spec | VRAM |
 |---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B | 131072 | q8_0 | q8_0 | 512 | no | MTP | 20.72 GiB |
 | Qwen3.8-27B-medium | 131072 | q8_0 | q8_0 | 512 | no | MTP | 20.14 GiB |
 | Qwen3.8-27B-fast | 131072 | q8_0 | q5_1 | 512 | no | DFlash2 | 20.24 GiB |
 | Qwen3.8-27B-vision | 131072 | q5_1 | q5_1 | 512 | yes | MTP | 20.01 GiB |
