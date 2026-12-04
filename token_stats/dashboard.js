@@ -594,7 +594,7 @@ function render() {
   // only models with at least one request in the selected range (colors stay
   // stable across ranges — they are assigned from the full dataset above)
   // further drop models below the Min requests threshold
-  const minReq = Math.max(0, parseInt(document.getElementById("minReqSel").value, 10) || 0);
+  const minReq = Math.max(1, parseInt(document.getElementById("minReqSel").value, 10) || 0);
   const reqCount = {};
   for (const r of recs) reqCount[r.model] = (reqCount[r.model] || 0) + 1;
   models = uniq.filter(m => (reqCount[m] || 0) >= minReq);
@@ -922,7 +922,10 @@ function renderSummary(perModel, detail, metric, speedTotal) {
   document.getElementById("summaryTitle").textContent =
     (isSpeed(metric) ? speedLabel(metric) : metricLabel(metric)) + " by model";
 
-  const sorted = models.slice().sort((a, b) => (perModel[b] || 0) - (perModel[a] || 0));
+  // only models with at least one request in range get a row — models that
+  // fall out of the range would otherwise show up with a 0 value
+  const sorted = models.filter(m => (perModel[m] || 0) !== 0)
+    .sort((a, b) => (perModel[b] || 0) - (perModel[a] || 0));
   const maxV = sorted.length ? (perModel[sorted[0]] || 0) : 0;
 
   list.innerHTML = sorted.map(m => {
