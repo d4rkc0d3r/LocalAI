@@ -4,7 +4,7 @@ setlocal enabledelayedexpansion
 :: Resolve script directory (works regardless of how the script is invoked)
 set "SCRIPT_DIR=%~dp0"
 set "SERVER_URL=http://127.0.0.1:8000"
-set "MODEL=Qwen4-35B-A3B"
+set "MODEL=Inkling-2-Mini-medium"
 set "WORKFLOW_DIR=%SCRIPT_DIR%pending_changes"
 set "OUTPUT_FILE=%SCRIPT_DIR%changes_summary.md"
 
