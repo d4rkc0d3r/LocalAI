@@ -12,7 +12,8 @@ My setup:
 Task:
 - Write a concise markdown summary of the changes I am likely to be interested in.
 - Group the changes by relevance.
-- For each commit give the short hash, the title, and one line on why it matters to my setup.
+- For each commit give the short hash, the title + clickable PR number, and one line on why it matters to my setup.  
+  This should be formatted as a table per group.
 - Some commits have no usable commit message (only the title and author, no body text).
   In that case, in the "why it matters" line state that there is no commit message and your
   judgment is based on the title alone. Do not invent details or make up a reason.
