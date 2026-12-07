@@ -8,13 +8,16 @@ wrapper that calls this script.
 Steps:
   1. Run git fetch in the llama.cpp-latest repo and write the list of new
      upstream commits to changes_raw_commits.md (mirrors fetch_changes.bat).
-  2. Pass 1 (PR selector): prompt_pr_select.txt + the packaged context asks the
+  2. Non-LLM prefiltering: drop commits whose title starts with sycl/vulkan/
+     vendor/docs/hip/metal and write the rest to changes_filtered_commits.md;
+     this is the commit list both LLM passes see.
+  3. Pass 1 (PR selector): prompt_pr_select.txt + the packaged context asks the
      model which PR numbers might be interesting based on title alone.
-  3. Fetch the markdown body of those PR numbers from the GitHub REST API,
+  4. Fetch the markdown body of those PR numbers from the GitHub REST API,
      with an LRU cache on disk (pr_cache.json, max 1000 entries).
-  4. Pass 2 (summarizer): a follow-up message in the same chain (prompt cache
+  5. Pass 2 (summarizer): a follow-up message in the same chain (prompt cache
      friendly) containing only prompt.txt + the PR descriptions.
-  5. Write the answer to the output file with a small header.
+  6. Write the answer to the output file with a small header.
 
 Usage:
     python pending_changes/summarize_changes.py [model_filter]
@@ -131,6 +134,58 @@ def fetch_changes(repo_dir, output_path):
     output_path.write_text("\n".join(lines), encoding="utf-8")
     print(f"  Done. Written to {output_path.name}")
     return ahead
+
+
+# Commit title prefixes filtered out before the LLM ever sees the list -
+# backends/features or maintenance areas the user does not use.
+FILTER_TITLE_PREFIXES = ("sycl", "vulkan", "vendor", "docs", "hip", "metal")
+
+
+def filter_changes(input_path, output_path):
+    """Non-LLM prefiltering: drop commits whose title starts (case-insensitive,
+    after any optional leading '[' tag') with a prefix in FILTER_TITLE_PREFIXES.
+
+    The input is the format produced by fetch_changes: a header, then commit
+    entries starting with '### <hash> - <title>' separated by '---' lines.
+    Kept entries are written verbatim. Returns the number of kept commits."""
+    text = input_path.read_text(encoding="utf-8")
+    blocks = text.split("\n---")
+    # First block is the header (title, count, date); last may be empty.
+    header = blocks[0] if blocks else ""
+    entries = []
+    for chunk in blocks[1:]:
+        chunk = chunk.strip("\n")
+        if chunk.strip():
+            entries.append(chunk)
+
+    commit_re = re.compile(r"^###\s+[0-9a-fA-F]+\s+-\s+(.+)$", re.M)
+    kept, dropped = [], []
+    for entry in entries:
+        m = commit_re.search(entry)
+        if m:
+            title = m.group(1)
+            # strip any leading "[...]" tag before matching prefixes
+            title = re.sub(r"^\[[^\]]*\]\s*", "", title).strip().lower()
+            prefix = title.split(None, 1)[0].rstrip(":,").strip("()[]")
+            if any(title == p or title.startswith(p + " ")
+                   or title.startswith(p + ":") for p in FILTER_TITLE_PREFIXES):
+                dropped.append(entry)
+                continue
+        kept.append(entry)
+
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    out = (
+        header.rstrip() + "\n\n"
+        f"**{len(kept)} of {len(kept) + len(dropped)} commit(s)** kept after "
+        f"prefix filtering ({', '.join(FILTER_TITLE_PREFIXES)}).\n\n"
+        f"Last filtered: {stamp}\n\n"
+        "---\n\n"
+        + "\n---\n\n".join(kept) + "\n"
+    )
+    output_path.write_text(out, encoding="utf-8")
+    print(f"  Kept {len(kept)} commit(s), filtered out {len(dropped)} "
+          f"({', '.join(FILTER_TITLE_PREFIXES)}). Written to {output_path.name}")
+    return len(kept)
 
 
 def resolve_model(server_url, wanted=None):
@@ -411,9 +466,19 @@ def main():
         sys.exit(1)
     prompt_text = prompt_path.read_text(encoding="utf-8").strip()
 
-    # Files to include in the prompt context
+    # Files to include in the prompt context. The commit list is the
+    # non-LLM-filtered variant (prefix filter drops Metal/SYCL/Vulkan/etc.);
+    # PR numbers in the selector come from the filtered file too.
+    filtered_file = work_dir / "changes_filtered_commits.md"
+    try:
+        filter_changes(changes_file, filtered_file)
+    except OSError as e:
+        print(f"ERROR: filter step failed: {e}", file=sys.stderr)
+        sys.exit(1)
+    print()
+
     files = [
-        changes_file,
+        filtered_file,
         ROOT_DIR / "README.md",
         ROOT_DIR / "LaunchServer.bat",
         ROOT_DIR / "models.ini",
@@ -476,10 +541,10 @@ def main():
             print("ERROR: pass 1 request failed.", file=sys.stderr)
             sys.exit(1)
 
-        # Hallucination guard: only keep numbers that actually appear in the
-        # commit list, then cap to --max-prs.
+        # Hallucination guard: only keep numbers the model actually saw in
+        # the filtered commit list, then cap to --max-prs.
         valid = set(extract_pr_numbers(
-            changes_file.read_text(encoding="utf-8")))
+            filtered_file.read_text(encoding="utf-8")))
         chosen = [n for n in select_pr_numbers(select_reply)
                   if n in valid][:args.max_prs]
         print(f"Selected PR numbers: {chosen if chosen else 'NONE'}")

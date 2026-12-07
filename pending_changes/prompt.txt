@@ -3,7 +3,10 @@ You are helping me review the newly fetched upstream llama.cpp changes.
 Context:
 - I maintain a personal Windows + CUDA setup.
 - My notes (README.md), server args (LaunchServer.bat) and model list (models.ini) are appended below.
-- The raw change list (changes_raw_commits.md) is also appended below.
+- The change list (changes_filtered_commits.md) is also appended below. Commits
+  for Metal, SYCL, Vulkan, HIP and other unused areas were already removed
+  before you see it, so the list only contains potentially relevant commits -
+  but still judge relevance yourself.
 
 My setup:
 - Hardware: single RTX 4090 24GB, ~20GB usable VRAM, 32GB RAM.
