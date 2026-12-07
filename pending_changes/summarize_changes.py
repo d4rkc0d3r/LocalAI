@@ -12,7 +12,9 @@ Steps:
      vendor/docs/hip/metal and write the rest to changes_filtered_commits.md;
      this is the commit list both LLM passes see.
   3. Pass 1 (PR selector): prompt_pr_select.txt + the packaged context asks the
-     model which PR numbers might be interesting based on title alone.
+     model which PR numbers might be interesting based on title alone. Short
+     commits (cuda-titled <10 body lines, or <5 body lines for anything that
+     survived filtering) are additionally marked programmatically.
   4. Fetch the markdown body of those PR numbers from the GitHub REST API,
      with an LRU cache on disk (pr_cache.json, max 1000 entries).
   5. Pass 2 (summarizer): a follow-up message in the same chain (prompt cache
@@ -62,6 +64,8 @@ GITHUB_REPO = "ggml-org/llama.cpp"
 PR_CACHE_PATH = SCRIPT_DIR / "pr_cache.json"
 PR_CACHE_MAX = 1000          # max cached PR bodies, LRU-evicted
 DEFAULT_MAX_PRS = 30         # max PR bodies to fetch per run
+CUDA_LINE_LIMIT = 10         # cuda-titled commits: fetch PR body below this many body lines
+BODY_LINE_LIMIT = 5          # any surviving commit: fetch PR body below this many lines
 
 
 def scrub(content):
@@ -138,7 +142,8 @@ def fetch_changes(repo_dir, output_path):
 
 # Commit title prefixes filtered out before the LLM ever sees the list -
 # backends/features or maintenance areas the user does not use.
-FILTER_TITLE_PREFIXES = ("sycl", "vulkan", "vendor", "docs", "hip", "metal")
+FILTER_TITLE_PREFIXES = ("sycl", "vulkan", "vendor", "docs", "hip", "metal",
+                         "hexagon")
 
 
 def filter_changes(input_path, output_path):
@@ -327,6 +332,38 @@ def extract_pr_numbers(text):
 def select_pr_numbers(response):
     """Parse '#NN' tokens out of the selector model's response."""
     return sorted(set(re.findall(r"#(\d+)", response)))
+
+
+def auto_mark_prs(text):
+    """Programmatic PR marking from the filtered commit list: a PR is marked
+    for fetching when its commit either
+
+      * contains 'cuda' in its title and the commit body is shorter than
+        CUDA_LINE_LIMIT body lines, or
+      * survived the prefix filtering and its commit body is shorter than
+        BODY_LINE_LIMIT lines (any surviving short commit is worth a look).
+
+    Returns an ordered list of PR number strings from the commit entries."""
+    marked = []
+
+    def add(texts):
+        for n in re.findall(r"#(\d+)", " ".join(texts)):
+            if n not in marked:
+                marked.append(n)
+
+    for entry in text.split("\n---"):
+        m = re.search(r"^###\s+[0-9a-fA-F]+\s+-\s+(.+)$", entry, re.M)
+        if not m:
+            continue
+        title = m.group(1)
+        body = re.sub(r"^###\s+[0-9a-fA-F]+\s+-\s+.+$", "", entry,
+                      count=1, flags=re.M).strip("\n").lstrip("\n")
+        body_lines = len([ln for ln in body.splitlines() if ln.strip()])
+        if "cuda" in title.lower() and body_lines < CUDA_LINE_LIMIT:
+            add([title, body])
+        elif body_lines < BODY_LINE_LIMIT:
+            add([title, body])
+    return marked
 
 
 def fetch_pr_body(number, cache_path, cache, failures):
@@ -542,11 +579,16 @@ def main():
             sys.exit(1)
 
         # Hallucination guard: only keep numbers the model actually saw in
-        # the filtered commit list, then cap to --max-prs.
-        valid = set(extract_pr_numbers(
-            filtered_file.read_text(encoding="utf-8")))
+        # the filtered commit list, then cap to --max-prs. On top of that,
+        # short commits are marked programmatically (see auto_mark_prs).
+        filtered_text = filtered_file.read_text(encoding="utf-8")
+        valid = set(extract_pr_numbers(filtered_text))
         chosen = [n for n in select_pr_numbers(select_reply)
                   if n in valid][:args.max_prs]
+        for n in auto_mark_prs(filtered_text):
+            if n in valid and n not in chosen:
+                chosen.append(n)
+        chosen.sort(key=int)
         print(f"Selected PR numbers: {chosen if chosen else 'NONE'}")
 
         if chosen:
