@@ -21,4 +21,5 @@ Task:
   be sure it is directly relevant to my exact setup - lower their confidence accordingly
   (e.g. put them in a separate "relevant by title only, no commit message" group).
 - Format any PR numbers like #25635 as clickable links to their pull request, e.g. [#25635](https://github.com/ggml-org/llama.cpp/pull/25635).
+- For performance changes: if a PR description quotes speedup numbers (tokens/s, us, %) for a model or quantization I use (see models.ini below), include those numbers explicitly in the "why it matters" line. Numbers measured on models I do not use are only worth mentioning as a side note.
 - Ignore changes for backends, models or features I do not use (Metal, SYCL, OpenCL, Hexagon, WebGPU, CI, NVFP4, version bump, ...).

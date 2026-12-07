@@ -8,10 +8,13 @@ wrapper that calls this script.
 Steps:
   1. Run git fetch in the llama.cpp-latest repo and write the list of new
      upstream commits to changes_raw_commits.md (mirrors fetch_changes.bat).
-  2. Build a prompt from prompt.txt, the raw change list and the README /
-     LaunchServer.bat / models.ini context files, plus the --help output of
-     llama-server.exe, and send it to the local server.
-  3. Write the answer to the output file with a small header.
+  2. Pass 1 (PR selector): prompt_pr_select.txt + the packaged context asks the
+     model which PR numbers might be interesting based on title alone.
+  3. Fetch the markdown body of those PR numbers from the GitHub REST API,
+     with an LRU cache on disk (pr_cache.json, max 1000 entries).
+  4. Pass 2 (summarizer): a follow-up message in the same chain (prompt cache
+     friendly) containing only prompt.txt + the PR descriptions.
+  5. Write the answer to the output file with a small header.
 
 Usage:
     python pending_changes/summarize_changes.py [model_filter]
@@ -33,9 +36,14 @@ Options:
     --branch      Upstream branch to compare against (default: repo's current branch)
     --fetch-only  Only do the fetch step, no LLM query
     --no-fetch    Skip the fetch step (use existing changes_raw_commits.md)
+    --max-prs     Max PR bodies to fetch per run (default: 30)
+    --skip-pr-pass  After the fetch step only; skip the PR selector and
+                     description passes and go straight to the summarizer
 """
 import argparse
 import json
+import os
+import re
 import subprocess
 import sys
 import urllib.request
@@ -47,6 +55,16 @@ SCRIPT_DIR = Path(__file__).resolve().parent          # pending_changes\
 ROOT_DIR = SCRIPT_DIR.parent                          # LocalAI root
 DEFAULT_SERVER_URL = "http://127.0.0.1:8000"
 DEFAULT_MODEL = "Inkling-2-Mini-medium"
+GITHUB_REPO = "ggml-org/llama.cpp"
+PR_CACHE_PATH = SCRIPT_DIR / "pr_cache.json"
+PR_CACHE_MAX = 1000          # max cached PR bodies, LRU-evicted
+DEFAULT_MAX_PRS = 30         # max PR bodies to fetch per run
+
+
+def scrub(content):
+    """Replace special thinking-boundary characters so they don't confuse the
+    model."""
+    return content.replace("\u001c", "<START_THINKING_TOKEN>").replace("\u001d", "<END_THINKING_TOKEN>")
 
 
 def run_git(cwd, args):
@@ -181,17 +199,19 @@ def get_server_help(server_exe):
     return text
 
 
-def query_server(server_url, model, prompt_content):
-    """Send the prompt to the chat completions endpoint and return the response."""
+def query_server_messages(server_url, model, messages, max_tokens=32768, label=""):
+    """Send a chat request with an explicit message list and return the
+    assistant text. This never exits on failure - the
+    caller decides whether a failed pass is fatal."""
     body = {
         "model": model,
         "stream": False,
-        "max_tokens": 32768,
-        "messages": [{"role": "user", "content": prompt_content}],
+        "max_tokens": max_tokens,
+        "messages": messages,
     }
     body_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
     url = f"{server_url}/v1/chat/completions"
-    print(f"Sending request to {url} (may take a few minutes)...")
+    print(f"Sending request to {url}{(' (' + label + ')') if label else ''} (may take a few minutes)...")
     req = urllib.request.Request(
         url,
         data=body_bytes,
@@ -200,11 +220,130 @@ def query_server(server_url, model, prompt_content):
     )
     try:
         with urllib.request.urlopen(req, timeout=3600) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.URLError as e:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
         print(f"ERROR: request failed: {e}", file=sys.stderr)
-        print(f"Is the server running with the {model} model loaded?", file=sys.stderr)
-        sys.exit(1)
+        return None, None
+    if data.get("error"):
+        print(f"ERROR: server error: {data['error']}", file=sys.stderr)
+        return None, None
+    msg = data["choices"][0]["message"]
+    text = (msg.get("content") or "").strip()
+    if not text:
+        text = (msg.get("reasoning_content") or "").strip()
+    return text, data
+
+
+# --- PR description fetching --------------------------------------------------
+
+def load_pr_cache(path):
+    """Load the LRU cache {number_str: entry} from disk. Returns empty dict on
+    any problem - a corrupt cache is never fatal."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def cache_touch(cache, key):
+    """LRU touch: move *key* to the end (most-recently-used)."""
+    if key in cache:
+        cache[key] = cache.pop(key)
+
+
+def save_pr_cache(cache, path):
+    """Persist the cache, keeping only the newest PR_CACHE_MAX entries."""
+    keys = list(cache.keys())
+    if len(keys) > PR_CACHE_MAX:
+        # dict preserves insertion order; keys[0] are the oldest
+        for k in keys[:-PR_CACHE_MAX]:
+            cache.pop(k, None)
+    path.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def extract_pr_numbers(text):
+    """All PR numbers mentioned as (#NN) or #NN in the commit list."""
+    return sorted(set(re.findall(r"#(\d+)", text)))
+
+
+def select_pr_numbers(response):
+    """Parse '#NN' tokens out of the selector model's response."""
+    return sorted(set(re.findall(r"#(\d+)", response)))
+
+
+def fetch_pr_body(number, cache_path, cache, failures):
+    """Fetch the markdown PR body from the GitHub REST API.
+
+    Returns (body, entry, source) where source is 'cache', 'fetched' or None.
+    Cache-first: a hit (and a hit for a number in *failures* is skipped, so we
+    don't retry a number that already failed this run) returns immediately and
+    bumps the LRU entry. Misses are fetched, inserted into the cache and the
+    cache is marked dirty (saved once by the caller). On failure the number is
+    recorded in *failures* instead."""
+    key = str(number)
+    if key in cache:
+        cache_touch(cache, key)
+        entry = cache[key]
+        return entry.get("body"), entry, "cache"
+    if key in failures:
+        return None, None, None
+    api_url = f"https://api.github.com/repos/{GITHUB_REPO}/issues/{number}"
+    headers = {
+        "User-Agent": "llama-changes-summarizer",
+        "Accept": "application/vnd.github+json",
+    }
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(api_url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        failures[key] = str(e)
+        print(f"  WARN: failed to fetch PR #{number}: {e}", file=sys.stderr)
+        return None, None, None
+    if data.get("message"):
+        failures[key] = data["message"]
+        print(f"  WARN: PR #{number}: {data['message']}", file=sys.stderr)
+        return None, None, None
+    entry = {
+        "title": data.get("title", ""),
+        "state": data.get("state", ""),
+        "body": data.get("body") or "(no description provided)",
+        "fetched": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    cache[key] = entry
+    return entry["body"], entry, "fetched"
+
+
+def build_pr_section(bodies, failures):
+    """Build the '===== PR DESCRIPTIONS =====' prompt section."""
+    parts = [
+        "",
+        "===== PR DESCRIPTIONS =====",
+        "",
+        "The following pull request descriptions are available for some of the",
+        "commits in the change list above (matched by their (#NN) number).",
+        "Commits without a description listed here had no usable commit",
+        "message AND no fetchable PR body - judge them by the title alone",
+        "as before. Include the PR link in the table for each covered commit.",
+    ]
+    if failures:
+        skipped = ", ".join(f"#{n}" for n in sorted(failures, key=int))
+        parts.append(f"NOTE: PR bodies could not be fetched for: {skipped}")
+    for num in sorted(bodies, key=int):
+        entry = bodies[num]
+        parts.append("")
+        parts.append(f"===== PR #{num} =====")
+        parts.append(f"Title: {entry['title']}  [{entry['state']}]")
+        parts.append(entry["body"])
+    parts.append("")
+    parts.append("===== END OF PR DESCRIPTIONS =====")
+    return "\n".join(parts)
 
 
 def main():
@@ -229,6 +368,10 @@ def main():
                         help="only fetch upstream changes, do not query the LLM")
     parser.add_argument("--no-fetch", action="store_true",
                         help="skip the fetch step and use existing changes_raw_commits.md")
+    parser.add_argument("--max-prs", type=int, default=DEFAULT_MAX_PRS,
+                        help=f"maximum number of PR descriptions to fetch (default: {DEFAULT_MAX_PRS})")
+    parser.add_argument("--skip-pr-pass", action="store_true",
+                        help="skip the PR selector/fetch pass and summarize from commit text only")
     args = parser.parse_args()
 
     server_url = args.server_url.rstrip("/")
@@ -287,43 +430,118 @@ def main():
     # Append the llama-server --help output as an extra prompt section
     server_help = get_server_help(Path(args.server_exe))
 
-    # Build prompt parts
-    parts = [prompt_text]
-    for f in files:
-        content = f.read_text(encoding="utf-8")
-        # Replace special thinking-boundary characters so they don't confuse the model.
-        content = content.replace("<think>", "<START_THINKING_TOKEN>").replace("</think>", "<END_THINKING_TOKEN>")
+    def build_context(prefix_parts):
+        """Assemble the shared prompt context: prefix parts + all files + help."""
+        parts = list(prefix_parts)
+        for f in files:
+            parts.append("")
+            parts.append(f"===== FILE: {f.name} =====")
+            parts.append(scrub(f.read_text(encoding="utf-8")))
         parts.append("")
-        parts.append(f"===== FILE: {f.name} =====")
-        parts.append(content)
-    parts.append("")
-    parts.append("===== END OF FILES =====")
-    if server_help:
-        parts.append("")
-        parts.append("===== llama-server --help =====")
-        parts.append(server_help)
+        parts.append("===== END OF FILES =====")
+        if server_help:
+            parts.append("")
+            parts.append("===== llama-server --help =====")
+            parts.append(server_help)
+        return "\n".join(parts)
 
-    prompt_content = "\n".join(parts)
-    print(f"Prompt size: {len(prompt_content) / 1024:.1f} KB")
+    def dump_summary(answer):
+        header = (
+            f"# llama.cpp Changes Summary\n"
+            f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"Model: {model}\n"
+            f"Source: changes_raw_commits.md\n"
+            f"---\n\n"
+        )
+        output_path.write_text(header + answer, encoding="utf-8")
+        print(f"Written to {output_path}")
 
-    # Step 3 - query the server and write the summary
-    data = query_server(server_url, model, prompt_content)
-    answer = data["choices"][0]["message"]["content"]
+    # --- Pass 1 (optional): select interesting PR numbers by title alone ---
+    pr_section = ""
+    select_prompt = select_reply = None
+    if args.skip_pr_pass:
+        print("Skipping PR description pass (--skip-pr-pass).")
+    else:
+        select_path = work_dir / "prompt_pr_select.txt"
+        if not select_path.exists():
+            print(f"ERROR: missing file {select_path}", file=sys.stderr)
+            sys.exit(1)
+        select_prompt = build_context(
+            [select_path.read_text(encoding="utf-8").strip()])
+        print(f"Pass 1 prompt size: {len(select_prompt) / 1024:.1f} KB")
+        select_reply, _ = query_server_messages(
+            server_url, model, [{"role": "user", "content": select_prompt}],
+            max_tokens=1024, label="pass 1")
+        if select_reply is None:
+            print("ERROR: pass 1 request failed.", file=sys.stderr)
+            sys.exit(1)
 
-    # Build output
-    header = (
-        f"# llama.cpp Changes Summary\n"
-        f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-        f"Model: {model}\n"
-        f"Source: changes_raw_commits.md\n"
-        f"---\n\n"
-    )
+        # Hallucination guard: only keep numbers that actually appear in the
+        # commit list, then cap to --max-prs.
+        valid = set(extract_pr_numbers(
+            changes_file.read_text(encoding="utf-8")))
+        chosen = [n for n in select_pr_numbers(select_reply)
+                  if n in valid][:args.max_prs]
+        print(f"Selected PR numbers: {chosen if chosen else 'NONE'}")
 
-    output_path.write_text(header + answer, encoding="utf-8")
+        if chosen:
+            # Fetch PR bodies (GitHub + on-disk LRU cache)
+            cache = load_pr_cache(PR_CACHE_PATH)
+            failures = {}
+            dirty = False
+            bodies = {}
+            n_fetched = n_cached = 0
+            for num in chosen:
+                body, entry, source = fetch_pr_body(num, PR_CACHE_PATH, cache, failures)
+                if entry:
+                    bodies[num] = entry
+                    if source == "fetched":
+                        n_fetched += 1
+                        dirty = True
+                    else:
+                        n_cached += 1
+                if len(failures) >= 2:
+                    print(f"Stopping after {len(failures)} fetch failures; "
+                          "skipping remaining PRs.")
+                    break
+            if dirty:
+                save_pr_cache(cache, PR_CACHE_PATH)
+            pr_section = build_pr_section(bodies, failures)
+            print(f"PR descriptions: {n_fetched} fetched, {n_cached} from "
+                  f"cache, {len(failures)} failed")
 
+    # --- Pass 2 / final summary ---
+    if args.skip_pr_pass or not pr_section:
+        # Single-request flow: prompt only, nothing extra appended.
+        prompt_content = build_context([prompt_text])
+        print(f"Prompt size: {len(prompt_content) / 1024:.1f} KB")
+        text, data = query_server_messages(
+            server_url, model, [{"role": "user", "content": prompt_content}],
+            label="summarizer")
+        if text is None:
+            print("ERROR: summarizer request failed.", file=sys.stderr)
+            sys.exit(1)
+    else:
+        # Pass 2 is a second message in the SAME chat chain so the server
+        # reuses the pass-1 prompt cache. The new message only carries
+        # prompt.txt + the PR descriptions.
+        chain = [
+            {"role": "user", "content": select_prompt},
+            {"role": "assistant", "content": select_reply},
+            {"role": "user", "content": "# Summary task\n\n" + pr_section.strip()
+             + "\n\n" + prompt_text},
+        ]
+        print(f"Pass 2 request: chained ({len(chain)} messages)")
+        text, data = query_server_messages(
+            server_url, model, chain, label="pass 2")
+        if text is None:
+            print("ERROR: pass 2 request failed.", file=sys.stderr)
+            sys.exit(1)
+
+    dump_summary(text)
     usage = data.get("usage", {})
-    print(f"Done. Tokens: {usage.get('prompt_tokens', '?')} prompt / {usage.get('completion_tokens', '?')} completion")
-    print(f"Written to {output_path}")
+    print(f"Done. Tokens: {usage.get('prompt_tokens', '?')} prompt / "
+          f"{usage.get('completion_tokens', '?')} completion")
 
 
 if __name__ == "__main__":

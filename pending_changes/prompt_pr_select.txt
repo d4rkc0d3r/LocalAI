@@ -1,0 +1,17 @@
+You are triaging an upstream llama.cpp change list. My setup: Windows 10/11, CUDA backend on an RTX 4090, llama-server with the OpenAI-compatible API, jinja chat templates, tool calling support.
+
+PR descriptions are fetched for the PR numbers you list below, so only list PRs where the description would actually tell me something new.
+
+Task:
+- Go through the change list below and output the pull request numbers relevant to my setup AND whose description is worth fetching.
+- Judge relevance from the TITLE and the commit body in the list; both are available.
+- Include a PR if it fixes or changes something in areas I use: server, CUDA, MoE, chat/jinja templates, tool calling, vocab, or model loading. When in doubt on relevance, INCLUDE it.
+- ALWAYS include performance-related PRs: changes mentioning op fusion, kernel fusion, optimizations, or speedups are worth fetching because their PR descriptions usually contain benchmark numbers (tg/pp, us, %) that are not in the commit list.
+- EXCLUDE these even if relevant, no point fetching a description:
+  - Commits whose existing commit body is already long enough to explain the change on its own (roughly more than ~5 lines of body text - they carry their own description, skip them). Exception: perf/fusion/speedup commits are always included regardless of body length, since benchmarks live in the PR description.
+  - Commits with no PR number, version/dependency bumps, docs, CI/build scripts, and backends I do not use (Metal, SYCL, OpenCL, Hexagon, WebGPU, HIP, Vulkan, NVFP4). Also skip pure UI changes.
+- Output each PR number on its own line, prefixed with '#', e.g. '#33966'.
+- Do not include any titles, explanations, markdown formatting or other prose.
+- If no PR numbers qualify, output exactly: NONE
+
+Context sections with the change list and my setup notes are appended below.
