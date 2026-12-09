@@ -8,7 +8,7 @@ wrapper that calls this script.
 Steps:
   1. Run git fetch in the llama.cpp-latest repo and write the list of new
      upstream commits to changes_raw_commits.md (mirrors fetch_changes.bat).
-  2. Non-LLM prefiltering: drop commits whose title starts with sycl/vulkan/
+  2. Non-LLM pre filtering: drop commits whose title starts with sycl/vulkan/
      vendor/docs/hip/metal and write the rest to changes_filtered_commits.md;
      this is the commit list both LLM passes see.
   3. Pass 1 (PR selector): prompt_pr_select.txt + the packaged context asks the
@@ -59,20 +59,13 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent          # pending_changes\
 ROOT_DIR = SCRIPT_DIR.parent                          # LocalAI root
 DEFAULT_SERVER_URL = "http://127.0.0.1:8000"
-DEFAULT_MODEL = "Inkling-2-Mini-medium"
+DEFAULT_MODEL = "Qwen4-35B-A3B"
 GITHUB_REPO = "ggml-org/llama.cpp"
 PR_CACHE_PATH = SCRIPT_DIR / "pr_cache.json"
 PR_CACHE_MAX = 1000          # max cached PR bodies, LRU-evicted
 DEFAULT_MAX_PRS = 30         # max PR bodies to fetch per run
 CUDA_LINE_LIMIT = 10         # cuda-titled commits: fetch PR body below this many body lines
 BODY_LINE_LIMIT = 5          # any surviving commit: fetch PR body below this many lines
-
-
-def scrub(content):
-    """Replace special thinking-boundary characters so they don't confuse the
-    model."""
-    return content.replace("\u001c", "<START_THINKING_TOKEN>").replace("\u001d", "<END_THINKING_TOKEN>")
-
 
 def run_git(cwd, args):
     """Run a git command and return its stdout. Raises RuntimeError on failure."""
@@ -147,7 +140,7 @@ FILTER_TITLE_PREFIXES = ("sycl", "vulkan", "vendor", "docs", "hip", "metal",
 
 
 def filter_changes(input_path, output_path):
-    """Non-LLM prefiltering: drop commits whose title starts (case-insensitive,
+    """Non-LLM pre filtering: drop commits whose title starts (case-insensitive,
     after any optional leading '[' tag') with a prefix in FILTER_TITLE_PREFIXES.
 
     The input is the format produced by fetch_changes: a header, then commit
@@ -538,7 +531,7 @@ def main():
         for f in files:
             parts.append("")
             parts.append(f"===== FILE: {f.name} =====")
-            parts.append(scrub(f.read_text(encoding="utf-8")))
+            parts.append(f.read_text(encoding="utf-8"))
         parts.append("")
         parts.append("===== END OF FILES =====")
         if server_help:
