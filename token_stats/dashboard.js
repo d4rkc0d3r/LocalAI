@@ -33,7 +33,7 @@ const MTOK = 1e6;
 // aggregate over ALL models unless a model is selected in the By Model panel.
 const SPEED_METRICS = new Set(["output", "prompt", "cache", "ot"]);
 const isSpeed = m => SPEED_METRICS.has(m);
-const speedLabel = m => ({ output: "Output tps", prompt: "Input tps", cache: "Cache Hit %", ot: "Output time %" }[m]);
+const speedLabel = m => ({ output: "Output tps", prompt: "Input tps", cache: "Cache Hit %", ot: "Input time %" }[m]);
 
 // Model selected in the By Model panel / dropdown (null = all models).
 // Shared across both metric groups: main-group stacks collapse to this model
@@ -302,11 +302,12 @@ function aggregateSpeedByDay(recs, m, bucketList) {
   const detail = {};
   for (const r of recs) {
     const k = bucketKeyForDay(r.day, aggMode);
-    const cell = perDay[k] || (perDay[k] = { tok: 0, ms: 0, cc: 0, ct: 0, os: 0, tms: 0 });
+    const cell = perDay[k] || (perDay[k] = { tok: 0, ms: 0, cc: 0, ct: 0, pms: 0, os: 0, tms: 0 });
     cell.tok += speedTokens(r, m);
     cell.ms  += speedMs(r, m);
     cell.cc  += r.cached;
     cell.ct  += r.cached + r.input;
+    cell.pms += r.promptMs;
     cell.os  += r.outputMs;
     cell.tms += r.promptMs + r.outputMs;
     const d = detail[k] || (detail[k] = { ptok: 0, pms: 0, otok: 0, oms: 0, cc: 0, ct: 0, tms: 0, models: {} });
@@ -316,7 +317,7 @@ function aggregateSpeedByDay(recs, m, bucketList) {
     d.tms  += r.promptMs + r.outputMs;
     d.models[r.model] = 1;         // which models contribute to this bucket
   }
-  if (bucketList) for (const d of bucketList) if (!(d in perDay)) perDay[d] = { tok: 0, ms: 0, cc: 0, ct: 0, os: 0, tms: 0 };
+  if (bucketList) for (const d of bucketList) if (!(d in perDay)) perDay[d] = { tok: 0, ms: 0, cc: 0, ct: 0, pms: 0, os: 0, tms: 0 };
   // values come from the FINAL per-day sums (what the bars draw), so maxTotal
   // always matches the tallest bar — no running-average spikes
   const perVal = {};
@@ -326,7 +327,7 @@ function aggregateSpeedByDay(recs, m, bucketList) {
     perVal[day] = m === "cache"
       ? (c.ct ? c.cc / c.ct * 100 : 0)
       : m === "ot"
-      ? (c.tms ? c.os / c.tms * 100 : 0)
+      ? (c.tms ? c.pms / c.tms * 100 : 0)
       : (c.ms ? c.tok / c.ms * 1000 : 0);
     if (perVal[day] > maxTotal) maxTotal = perVal[day];
   }
@@ -385,7 +386,7 @@ function aggregateByModel(recs, metric) {
     for (const m in acc) {
       const c = acc[m];
       perModel[m] = metric === "cache"  ? (c.ct  ? c.cc / c.ct  * 100 : 0)
-                   : metric === "ot"    ? (c.tms ? c.os / c.tms * 100 : 0)
+                   : metric === "ot"    ? (c.tms ? c.pms / c.tms * 100 : 0)
                    :                       (c.ms  ? c.tok / c.ms * 1000 : 0);
     }
     // per-model token/time detail for the tps modes (tokens + time + tps in the tooltip)
@@ -618,17 +619,18 @@ function render() {
   // sum ms, sum cached / sum input, …) — NOT sum the per-model averages
   let speedTotal = null;
   if (speedActive) {
-    let tok = 0, ms = 0, cc = 0, ct = 0, os = 0, tms = 0;
+    let tok = 0, ms = 0, cc = 0, ct = 0, pms = 0, os = 0, tms = 0;
     for (const r of speedRecs) {
       tok += speedTokens(r, metric);
       ms  += speedMs(r, metric);
       cc  += r.cached;
       ct  += r.cached + r.input;
+      pms += r.promptMs;
       os  += r.outputMs;
       tms += r.promptMs + r.outputMs;
     }
     speedTotal = metric === "cache"  ? (ct  ? cc / ct  * 100 : 0)
-               : metric === "ot"    ? (tms ? os / tms * 100 : 0)
+               : metric === "ot"    ? (tms ? pms / tms * 100 : 0)
                :                       (ms  ? tok / ms * 1000 : 0);
   }
 
@@ -691,7 +693,7 @@ function showSpeedDayTooltip(e, day, m, d, scope) {
   const pTps = p.pms ? p.ptok / p.pms * 1000 : 0;
   const oTps = p.oms ? p.otok / p.oms * 1000 : 0;
   const pct  = p.ct ? p.cc / p.ct * 100 : 0;
-  const otPct = p.tms ? p.oms / p.tms * 100 : 0;
+  const itPct = p.tms ? p.pms / p.tms * 100 : 0;
   const html =
     '<div class="tt-title">' + bucketTitle(day) + " — " + speedLabel(m) + (scope ? " · " + scope : "") + "</div>" +
     '<div class="tt-grid">' +
@@ -702,7 +704,7 @@ function showSpeedDayTooltip(e, day, m, d, scope) {
       : m === "ot"
       ? '<span class="lbl">input time</span><span class="val">' + fmtHms(p.pms) + '</span>' +
         '<span class="lbl">output time</span><span class="val">' + fmtHms(p.oms) + '</span>' +
-        '<span class="lbl">output share</span><span class="val">' + otPct.toFixed(1) + "%</span>"
+        '<span class="lbl">input share</span><span class="val">' + itPct.toFixed(1) + "%</span>"
       : m === "output"
       ? '<span class="lbl">tokens</span><span class="val">' + fmt(p.otok) + '</span>' +
         '<span class="lbl">time</span><span class="val">' + fmtHms(p.oms) + '</span>' +
@@ -723,12 +725,19 @@ function renderChart(agg, metric) {
   const region = bars.parentElement;
   const speed = isSpeed(metric);
   // round the axis top up to clean steps: ×20 for requests, ×$0.05 for luna,
-  // tps steps for the speed group (20 out / 200 in), fixed 0–100 for ratios
+  // tps steps for the speed group (20 out / 200 in), step up from the largest
+  // bar for ratio metrics so ticks stay whole percentages
   let top;
   if (speed) {
-    const isRatio = metric === "cache" || metric === "ot";
-    const step = metric === "prompt" ? 200 : 20;
-    top = isRatio ? 100 : Math.max(step, Math.ceil((maxTotal || 0) / step) * step);
+    if (metric === "cache" || metric === "ot") {
+      // step from the largest bar, rounded up; steps of 20/10/5 keep every
+      // tick (top / 5) a whole percentage, so no fractional markers exist
+      const step = maxTotal > 50 ? 20 : maxTotal > 20 ? 10 : 5;
+      top = Math.max(step, Math.ceil((maxTotal || 0) / step) * step);
+    } else {
+      const step = metric === "prompt" ? 200 : 20;
+      top = Math.max(step, Math.ceil((maxTotal || 0) / step) * step);
+    }
   }
   else if (metric === "requests") top = Math.max(20, Math.ceil((maxTotal || 1) / 20) * 20);
   else if (metric === "luna")         top = Number((Math.ceil((maxTotal || 1) / 0.05) * 0.05).toFixed(2));
@@ -877,10 +886,10 @@ function breakdownGrid(d, metric) {
   }
   if (metric === "ot") {
     const c = d || { p: 0, o: 0 };
-    const share = (c.p + c.o) ? c.o / (c.p + c.o) * 100 : 0;
+    const share = (c.p + c.o) ? c.p / (c.p + c.o) * 100 : 0;
     return '<span class="lbl">input time</span><span class="val">' + fmtHms(c.p) + '</span>' +
       '<span class="lbl">output time</span><span class="val">' + fmtHms(c.o) + '</span>' +
-      '<span class="lbl">output share</span><span class="val">' + share.toFixed(1) + "%</span>";
+      '<span class="lbl">input share</span><span class="val">' + share.toFixed(1) + "%</span>";
   }
   if (metric === "time" || metric === "electric") {
     const c = d || { p: 0, o: 0 };
@@ -1031,7 +1040,7 @@ if (cacheSpeedBtn) {
 }
 const otSpeedBtn = document.querySelector('#speedBtns button[data-speed="ot"]');
 if (otSpeedBtn) {
-  wireTooltip(otSpeedBtn, "Output time %", "output time / total time<br>summed per group before dividing");
+  wireTooltip(otSpeedBtn, "Input time %", "input time / total time<br>summed per group before dividing");
 }
 
 // The two button groups are mutually exclusive: whichever is pressed owns

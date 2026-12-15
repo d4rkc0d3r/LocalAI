@@ -43,7 +43,7 @@
       <button type="button" data-speed="output">Output tps</button>
       <button type="button" data-speed="prompt">Input tps</button>
       <button type="button" data-speed="cache">Cache Hit %</button>
-      <button type="button" data-speed="ot">Output time %</button>
+      <button type="button" data-speed="ot">Input time %</button>
     </div>
   </div>
   <div class="control-group">
@@ -83,6 +83,9 @@
 
 <div id="tooltip"></div>
 
-<script src="dashboard.js"></script>
+<script>
+// cache-bust so dashboard.js changes are picked up without a hard reload
+document.write('<script src="dashboard.js?v=' + Date.now() + '"><\/script>');
+</script>
 </body>
 </html>
