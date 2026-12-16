@@ -136,7 +136,8 @@ def fetch_changes(repo_dir, output_path):
 # Commit title prefixes filtered out before the LLM ever sees the list -
 # backends/features or maintenance areas the user does not use.
 FILTER_TITLE_PREFIXES = ("sycl", "vulkan", "vendor", "docs", "hip", "metal",
-                         "hexagon")
+                         "hexagon", "workflows", "ci", "ggml-hip", "ggml-cpu",
+                         "ggml-zendnn", "ggml-hrx", "opencl", "tests")
 
 
 def filter_changes(input_path, output_path):
