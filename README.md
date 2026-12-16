@@ -149,7 +149,7 @@ removed `no-mmproj-offload` vision offload to cpu. now models either have gpu vi
 
 patch log output in server-context.cpp to mention cached token count and add parser for log to extract per request stats into a simple table. then add html dashboard to visualize stats. also added automatic test added to build script to ensure parsing works correctly after new build.
 
-testing vram savings from https://github.com/ggml-org/llama.cpp/pull/31669  
+testing vram savings from [#31669](https://github.com/ggml-org/llama.cpp/pull/31669)  
 | Model | before | after |
 | :--- | ---: | ---: |
 | Qwen3.8-27B-medium | 19.95 GiB | 19.53 GiB |
@@ -182,13 +182,16 @@ inkling compute buffer fix got merged. dspark ubatch 64 entry is now 17.28 GiB. 
 
 switch inkling top-k to 64. disabled top-k is what made probabilistic spec decode so very slow. with top-k 64 its faster than greedy.
 
-#34357 fixes high cpu load for inkling dspark
+[#34357](https://github.com/ggml-org/llama.cpp/pull/34357) fixed high cpu load for inkling dspark
 
 **Qwen4 35B A3B** is here. couple gb of lazy loaded ple file, works fine even on sata ssd. should do an experiment with it fully loaded into ram for comparison.  
 * its quite big in vram: UD-IQ3_S is 20.7 GiB at 131k q8_0 ctx. without MTP 19.45 GiB but obviously I want the MTP. quick test was ~85 tps without and ~110 tps with MTP.
 * I tried q8_0 ple file and saw no noticeable speed loss so keep using that now.
 * qwen updated MTP head its even faster now.  
   dont make the mistake of specifying an external spec-draft-model if the main file already has MTP, it will load tensors from both files!
+
+love me some free vram to download: [#34202](https://github.com/ggml-org/llama.cpp/pull/34202)  
+see [vram.md](vram.md) for change numbers
 
 ### KV Cache Quant
 * https://www.reddit.com/r/LocalLLaMA/comments/1mhlj69/whats_the_verdict_on_using_quantized_kv_cache/n71q12e/
