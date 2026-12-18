@@ -1,0 +1,12 @@
+Task: re-judge one commit with its PR description.
+- Earlier I triaged every commit in the change list. For the commit you are
+  about to see, my earlier verdict was that it is interesting enough to re-read
+  WITH its full pull request description, which is appended after the commit
+  entry.
+- Re-judge the commit below using BOTH the commit entry and the PR description.
+- Answer with EXACTLY one line, nothing else:
+  TAKE  worth including in the final summary
+  SKIP: reason  not worth including; give a short reason in at most 10
+                words after 'SKIP:', e.g. 'SKIP: no measurable speedup'
+- Do not write any reasoning, benchmark notes or prose - the final summary
+  pass sees the full PR description and handles the "why it matters" line.

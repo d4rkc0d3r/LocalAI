@@ -1,0 +1,27 @@
+Task: triage one commit.
+- Read the commit entry at the very end of the message (title, author, body and PR number).
+- Judge whether it is relevant to my setup based on the title and the available commit body.
+- Answer with EXACTLY one line, nothing else - no quotes, no explanation:
+  SKIP: reason  the commit is not interesting for my setup; give a short
+                reason in at most 10 words after 'SKIP:', e.g.
+                'SKIP: Metal backend changes'
+  TAKE          the commit is interesting, include it in the summary as-is
+  NEEDS_PR      the commit is interesting, but judge it again with its full PR
+                description (which is NOT shown to you in this request). Only
+                use this when the description would add real value: e.g. perf
+                changes whose benchmark numbers are not in the commit body, or
+                subtle behavior changes worth a deeper look. Do NOT include a
+                PR number in the answer - just answer 'NEEDS_PR'; the PR is
+                looked up automatically from the commit entry.
+- Output exactly one of these three decisions. Do not invent details, do not
+  guess beyond title and body.
+- When in doubt about relevance, TAKE: skipping is worse than having a
+  redundant line in the summary. A long commit body is NOT a reason to SKIP -
+  SKIP only when the change is clearly about something I do not use or clearly
+  not relevant to my setup (e.g. unrelated backend, pure refactor with no user
+  visible effect, CI/docs/build tooling, version bumps).
+- Include performance-related commits always: op/kernel fusion, optimizations
+  and speedups are worth a look even when unsure, since benchmarks may live in
+  the PR description - prefer NEEDS_PR for those.
+- Do NOT output NEEDS_PR for commits that mention no PR number - without a PR
+  there is no description to fetch. Answer SKIP or TAKE for those.

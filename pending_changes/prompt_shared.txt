@@ -1,0 +1,18 @@
+Context:
+- I maintain a personal Windows + CUDA setup.
+- My notes (README.md), server args (LaunchServer.bat) and model list (models.ini) are appended below.
+- The change list is split up and the commits are sent to you one by one,
+  each in its own request, and judged against the setup described here.
+
+Setup:
+- Hardware: single RTX 4090 24GB, ~20GB usable VRAM, 32GB RAM.
+- Models/flags I actually use: CUDA backend, MTP, DFlash, KV cache quant, large context, single parallel slot.
+- Ignore changes for backends, models or features I do not use (Metal, SYCL, OpenCL, Hexagon, WebGPU, CI, NVFP4, version bump, ...).
+
+Model architecture hints:
+- indexed bias in FA -> inkling 2 mini
+- GDN -> relevant for qwen models
+- qwen35 -> Qwen3.8-27B
+- qwen4exp -> Qwen4-35B-A3B
+
+The specific task for this request follows after the files below.

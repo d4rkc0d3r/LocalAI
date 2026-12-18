@@ -9,17 +9,37 @@ Steps:
   1. Run git fetch in the llama.cpp-latest repo and write the list of new
      upstream commits to changes_raw_commits.md (mirrors fetch_changes.bat).
   2. Non-LLM pre filtering: drop commits whose title starts with sycl/vulkan/
-     vendor/docs/hip/metal and write the rest to changes_filtered_commits.md;
-     this is the commit list both LLM passes see.
-  3. Pass 1 (PR selector): prompt_pr_select.txt + the packaged context asks the
-     model which PR numbers might be interesting based on title alone. Short
-     commits (cuda-titled <10 body lines, or <5 body lines for anything that
-     survived filtering) are additionally marked programmatically.
-  4. Fetch the markdown body of those PR numbers from the GitHub REST API,
-     with an LRU cache on disk (pr_cache.json, max 1000 entries).
-  5. Pass 2 (summarizer): a follow-up message in the same chain (prompt cache
-     friendly) containing only prompt.txt + the PR descriptions.
-  6. Write the answer to the output file with a small header.
+     vendor/docs/hip/metal and write the rest to changes_filtered_commits.md.
+  3. Short-commit fast path: commits whose PR description is worth fetching
+     regardless of model triage (cuda-titled with <10 body lines, or any
+     surviving commit with <5 body lines) get their PR body fetched right
+     away from the commit number in the list; no triage round.
+  4. Triage pass (per commit): one request per remaining commit. The shared
+     setup context is sent first (identical prefix for every request, so the
+     server can reuse its prompt cache), the commit entry last. The model
+     answers exactly one of:
+       SKIP          - not interesting for my setup
+       TAKE          - include in the final summary
+       NEEDS_PR      - interesting, but judge again with the PR description
+                       (the PR number is taken from the commit entry itself)
+     Commits that mention no PR number can only get SKIP or TAKE.
+  5. PR description pass (only NEEDS_PR commits): fetch the PR markdown bodies
+     from the GitHub REST API (LRU cache, pr_cache.json, max 1000 entries) and
+     re-ask per commit with title + commit body + PR description. Again the
+     answer is only SKIP or TAKE; benchmark notes and reasoning are left to
+     the final summary pass.
+  6. Final summary pass: a single request with prompt_summary.txt, the shared
+     context and only the commits that ended up as TAKE (including their PR
+     bodies).
+  7. Write the answer to the output file with a small header.
+
+Every LLM request result can be echoed to the console with --debug.
+
+Prompt files (all in the working directory):
+    prompt_shared.txt     setup context, prefix for every request
+    prompt_triage.txt     task: per-commit triage (SKIP/TAKE/NEEDS_PR)
+    prompt_pr_recheck.txt task: re-judge a commit with its PR description
+    prompt_summary.txt    task: final summary of the kept commits
 
 Usage:
     python pending_changes/summarize_changes.py [model_filter]
@@ -33,17 +53,16 @@ Arguments:
                   first available model is picked.
 
 Options:
-    --server-url  Base URL of the llama.cpp server (default: http://127.0.0.1:8000)
-    --output      Path to write the summary output file
-    --dir         Directory for the workflow files (default: this script's dir)
-    --repo        llama.cpp repo to fetch from (default: <root>/llama.cpp-latest)
-    --server-exe  llama-server.exe to call with --help (default: <root>/llama.cpp-CUDA/llama-server.exe)
-    --branch      Upstream branch to compare against (default: repo's current branch)
-    --fetch-only  Only do the fetch step, no LLM query
-    --no-fetch    Skip the fetch step (use existing changes_raw_commits.md)
-    --max-prs     Max PR bodies to fetch per run (default: 30)
-    --skip-pr-pass  After the fetch step only; skip the PR selector and
-                     description passes and go straight to the summarizer
+    --server-url   Base URL of the llama.cpp server (default: http://127.0.0.1:8000)
+    --output       Path to write the summary output file
+    --dir          Directory for the workflow files (default: this script's dir)
+    --repo         llama.cpp repo to fetch from (default: <root>/llama.cpp-latest)
+    --server-exe   llama-server.exe to call with --help (default: <root>/llama.cpp-CUDA/llama-server.exe)
+    --branch       Upstream branch to compare against (default: repo's current branch)
+    --fetch-only   Only do the fetch step, no LLM query
+    --no-fetch     Skip the fetch step (use existing changes_raw_commits.md)
+    --max-prs      Max PR bodies to fetch per run (default: 30)
+    --debug        Log every LLM request and its response to the console
 """
 import argparse
 import json
@@ -253,10 +272,26 @@ def get_server_help(server_exe):
     return text
 
 
-def query_server_messages(server_url, model, messages, max_tokens=32768, label=""):
+CONTEXT_TOO_LONG_RE = re.compile(
+    r"context|prompt.{0,40}(too long|exceeds|overflow|tokens)|n_ctx|slot context",
+    re.I)
+
+
+def context_is_too_long(text, data):
+    """True when an HTTP 400 or an error field looks like a context-window
+    overflow (server-side n_ctx / prompt too long)."""
+    blob = f"{text} {json.dumps(data) if data else ''}"
+    return bool(CONTEXT_TOO_LONG_RE.search(blob))
+
+
+def query_server_messages(server_url, model, messages, max_tokens=32768,
+                          label="", debug=False):
     """Send a chat request with an explicit message list and return the
-    assistant text. This never exits on failure - the
-    caller decides whether a failed pass is fatal."""
+    assistant text. This never exits on failure - the caller decides whether
+    a failed request is fatal.
+
+    With *debug*, the prompt of every request and the raw response are echoed
+    to the console."""
     body = {
         "model": model,
         "stream": False,
@@ -265,7 +300,12 @@ def query_server_messages(server_url, model, messages, max_tokens=32768, label="
     }
     body_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
     url = f"{server_url}/v1/chat/completions"
-    print(f"Sending request to {url}{(' (' + label + ')') if label else ''} (may take a few minutes)...")
+    if debug:
+        print(f"----- DEBUG REQUEST [{label}] -----")
+        for m in messages:
+            print(f"--- {m['role'].upper()} ---")
+            print(m["content"])
+        print("----- END DEBUG REQUEST -----\n")
     req = urllib.request.Request(
         url,
         data=body_bytes,
@@ -275,12 +315,29 @@ def query_server_messages(server_url, model, messages, max_tokens=32768, label="
     try:
         with urllib.request.urlopen(req, timeout=3600) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        if e.code == 400 and context_is_too_long(err_body, None):
+            print(f"WARN: context overflow on {label or 'request'}: {err_body.strip()[:200]}",
+                  file=sys.stderr)
+            return None, {"too_long": True, "error": err_body}
+        print(f"ERROR: request failed: HTTP {e.code}: {err_body.strip()[:500]}",
+              file=sys.stderr)
+        return None, None
     except Exception as e:
         print(f"ERROR: request failed: {e}", file=sys.stderr)
         return None, None
     if data.get("error"):
         print(f"ERROR: server error: {data['error']}", file=sys.stderr)
         return None, None
+    if debug:
+        print(f"----- DEBUG RESPONSE [{label}] -----")
+        print(data["choices"][0]["message"].get("content"))
+        print("----- END DEBUG RESPONSE -----\n")
     msg = data["choices"][0]["message"]
     text = (msg.get("content") or "").strip()
     if not text:
@@ -318,46 +375,112 @@ def save_pr_cache(cache, path):
     path.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
-def extract_pr_numbers(text):
-    """All PR numbers mentioned as (#NN) or #NN in the commit list."""
-    return sorted(set(re.findall(r"#(\d+)", text)))
+COMMIT_RE = re.compile(r"^###\s+([0-9a-fA-F]+)\s+-\s+(.+)$", re.M)
 
 
-def select_pr_numbers(response):
-    """Parse '#NN' tokens out of the selector model's response."""
-    return sorted(set(re.findall(r"#(\d+)", response)))
+def parse_commit_entry(entry):
+    """Split one filtered commit entry into its parts.
+
+    Returns a dict with keys:
+      hash   short commit hash
+      title  commit title (without the leading '[tag] ' if present)
+      body   everything after the author line / title (may be empty)
+      prs    list of PR number strings mentioned as (#NN) or #NN
+    Returns None when the entry has no recognizable '### <hash> - <title>'."""
+    m = COMMIT_RE.search(entry)
+    if not m:
+        return None
+    body = COMMIT_RE.sub("", entry, count=1).strip("\n")
+    return {
+        "hash": m.group(1),
+        "title": m.group(2).strip(),
+        "body": body.strip(),
+        "prs": sorted(set(re.findall(r"#(\d+)", entry)), key=int),
+    }
 
 
-def auto_mark_prs(text):
-    """Programmatic PR marking from the filtered commit list: a PR is marked
-    for fetching when its commit either
+def parse_filtered_commits(text):
+    """All commit entries of a filtered commit list, in order."""
+    entries = []
+    for chunk in text.split("\n---"):
+        entry = parse_commit_entry(chunk)
+        if entry:
+            entries.append(entry)
+    return entries
+
+
+def is_short_commit(entry):
+    """Short-commit heuristic: fetch the PR description for this commit
+    immediately (no triage round) when it
 
       * contains 'cuda' in its title and the commit body is shorter than
         CUDA_LINE_LIMIT body lines, or
-      * survived the prefix filtering and its commit body is shorter than
-        BODY_LINE_LIMIT lines (any surviving short commit is worth a look).
+      * has a commit body shorter than BODY_LINE_LIMIT lines.
 
-    Returns an ordered list of PR number strings from the commit entries."""
-    marked = []
+    Only meaningful for commits that survived the prefix filtering."""
+    body_lines = len([ln for ln in entry["body"].splitlines() if ln.strip()])
+    return ("cuda" in entry["title"].lower() and body_lines < CUDA_LINE_LIMIT
+            or body_lines < BODY_LINE_LIMIT)
 
-    def add(texts):
-        for n in re.findall(r"#(\d+)", " ".join(texts)):
-            if n not in marked:
-                marked.append(n)
 
-    for entry in text.split("\n---"):
-        m = re.search(r"^###\s+[0-9a-fA-F]+\s+-\s+(.+)$", entry, re.M)
-        if not m:
-            continue
-        title = m.group(1)
-        body = re.sub(r"^###\s+[0-9a-fA-F]+\s+-\s+.+$", "", entry,
-                      count=1, flags=re.M).strip("\n").lstrip("\n")
-        body_lines = len([ln for ln in body.splitlines() if ln.strip()])
-        if "cuda" in title.lower() and body_lines < CUDA_LINE_LIMIT:
-            add([title, body])
-        elif body_lines < BODY_LINE_LIMIT:
-            add([title, body])
-    return marked
+def parse_triage_response(text):
+    """Parse one triage answer.
+
+    Returns (decision, pr_or_none, reason) where decision is one of 'SKIP',
+    'TAKE', 'NEEDS_PR' or 'ERROR'; pr is the number for NEEDS_PR ('#NN' ->
+    'NN') and reason is the short SKIP explanation (may be '' or None).
+    'ERROR' means the reply carried no usable decision; callers must treat it
+    as fatal-or-fallback (never skip silently)."""
+    if not text:
+        return "ERROR", None, None
+    line = text.strip().splitlines()[0] if text.strip() else ""
+    first = line.upper()
+    if "NEEDS_PR" in first or "NEEDS PR" in first:
+        # The number is optional in the answer; the caller resolves it from
+        # the commit entry when missing.
+        m = re.search(r"#(\d+)", first)
+        return "NEEDS_PR", m.group(1) if m else None, None
+    if re.search(r"\bSKIP\b", first):
+        m = re.search(r"SKIP\s*[\-:]\s*(.+)", line, re.IGNORECASE)
+        return "SKIP", None, m.group(1).strip() if m else ""
+    if re.search(r"\bTAKE\b", first):
+        return "TAKE", None, None
+    # Loose fallback: bare tokens
+    if first.startswith("S"):
+        m = re.search(r"[\W]\s*(.+)", line)
+        return "SKIP", None, m.group(1).strip() if m else ""
+    if first.startswith("T"):
+        return "TAKE", None, None
+    return "ERROR", None, None
+
+
+def pr_url(number):
+    """URL of a pull request for the tracked repo."""
+    return f"https://github.com/{GITHUB_REPO}/pull/{number}"
+
+
+def build_skipped_section(skipped):
+    """Appendix listing every skipped commit: hash + title (with '#NN'
+    inline-replaced by a clickable PR link) + short reason."""
+    lines = ["## Skipped commits", "",
+             "Commits judged not relevant to this setup:", "",
+             "| Commit | Reason for skipping |",
+             "| --- | --- |"]
+    for h, title, prs, d in skipped:
+        commit = f"`{h}` {inline_pr_links(title, prs)}"
+        reason = d['reason'] or "not stated"
+        lines.append(f"| {commit} | {reason} |")
+    return "\n".join(lines) + "\n"
+
+
+def inline_pr_links(title, prs):
+    """Replace '#NN' tokens in the commit title with clickable PR links.
+    Only numbers known to belong to this commit (*prs*) are linked; others
+    (e.g. fixes/refs in the body) stay as plain text."""
+    result = title
+    for n in sorted(prs, key=lambda s: -len(s)):
+        result = result.replace(f"#{n}", f"[#{n}]({pr_url(n)})")
+    return result
 
 
 def fetch_pr_body(number, cache_path, cache, failures):
@@ -406,21 +529,18 @@ def fetch_pr_body(number, cache_path, cache, failures):
     return entry["body"], entry, "fetched"
 
 
-def build_pr_section(bodies, failures):
-    """Build the '===== PR DESCRIPTIONS =====' prompt section."""
+def build_pr_section(bodies):
+    """Build the '===== PR DESCRIPTIONS =====' prompt section.
+
+    *bodies* maps PR number string -> cache entry."""
     parts = [
         "",
         "===== PR DESCRIPTIONS =====",
         "",
         "The following pull request descriptions are available for some of the",
-        "commits in the change list above (matched by their (#NN) number).",
-        "Commits without a description listed here had no usable commit",
-        "message AND no fetchable PR body - judge them by the title alone",
-        "as before. Include the PR link in the table for each covered commit.",
+        "commits listed above, matched by their (#NN) number. Commits without",
+        "a description listed here were judged from the commit list alone.",
     ]
-    if failures:
-        skipped = ", ".join(f"#{n}" for n in sorted(failures, key=int))
-        parts.append(f"NOTE: PR bodies could not be fetched for: {skipped}")
     for num in sorted(bodies, key=int):
         entry = bodies[num]
         parts.append("")
@@ -456,8 +576,8 @@ def main():
                         help="skip the fetch step and use existing changes_raw_commits.md")
     parser.add_argument("--max-prs", type=int, default=DEFAULT_MAX_PRS,
                         help=f"maximum number of PR descriptions to fetch (default: {DEFAULT_MAX_PRS})")
-    parser.add_argument("--skip-pr-pass", action="store_true",
-                        help="skip the PR selector/fetch pass and summarize from commit text only")
+    parser.add_argument("--debug", action="store_true",
+                        help="log every LLM request and its response to the console")
     args = parser.parse_args()
 
     server_url = args.server_url.rstrip("/")
@@ -491,15 +611,9 @@ def main():
     model = resolve_model(server_url, args.model_filter)
     print(f"Using model: {model}")
 
-    prompt_path = work_dir / "prompt.txt"
-    if not prompt_path.exists():
-        print(f"ERROR: missing file {prompt_path}", file=sys.stderr)
-        sys.exit(1)
-    prompt_text = prompt_path.read_text(encoding="utf-8").strip()
-
-    # Files to include in the prompt context. The commit list is the
-    # non-LLM-filtered variant (prefix filter drops Metal/SYCL/Vulkan/etc.);
-    # PR numbers in the selector come from the filtered file too.
+    # Files for the shared per-commit prompt context. The huge commit list
+    # itself is NOT part of the shared context: each request carries its own
+    # commit entry, so the identical cached prefix stays small.
     filtered_file = work_dir / "changes_filtered_commits.md"
     try:
         filter_changes(changes_file, filtered_file)
@@ -508,8 +622,11 @@ def main():
         sys.exit(1)
     print()
 
+    # NOTE: the raw commit list is deliberately NOT part of the shared
+    # context here - each per-commit request carries its own commit entry,
+    # so keeping the huge list out of the shared prefix keeps that prefix
+    # small and the server-side prompt cache hot.
     files = [
-        filtered_file,
         ROOT_DIR / "README.md",
         ROOT_DIR / "LaunchServer.bat",
         ROOT_DIR / "models.ini",
@@ -526,9 +643,11 @@ def main():
     # Append the llama-server --help output as an extra prompt section
     server_help = get_server_help(Path(args.server_exe))
 
-    def build_context(prefix_parts):
-        """Assemble the shared prompt context: prefix parts + all files + help."""
-        parts = list(prefix_parts)
+    def build_context(context_prompt):
+        """Assemble ONE shared prompt text: setup prompt first (identical for
+        every request, so the server's prompt cache gets reused), then the
+        setup files and the llama-server --help section."""
+        parts = [context_prompt.strip()]
         for f in files:
             parts.append("")
             parts.append(f"===== FILE: {f.name} =====")
@@ -541,6 +660,35 @@ def main():
             parts.append(server_help)
         return "\n".join(parts)
 
+    def ask(shared_prompt, question_block, label, max_tokens=1024):
+        """Send one chat request and abort the script on failure (the
+        per-commit passes rely on their answers; a half-run summary is worse
+        than none).
+
+        Message layout, identical prefix on top so the server's prompt cache
+        hits on every per-commit request:
+          user:      <shared prompt: task prompt + setup files + --help>
+          assistant: "OK."   <- cache boundary
+          user:      <question: commit entry, optional PR description, ...>
+        """
+        msgs = [
+            {"role": "user", "content": shared_prompt},
+            {"role": "assistant", "content": "OK."},
+            {"role": "user", "content": question_block},
+        ]
+        text, data = query_server_messages(
+            server_url, model, msgs, max_tokens=max_tokens,
+            label=label, debug=args.debug)
+        if text is not None:
+            return text
+        if data and data.get("too_long"):
+            print(f"ERROR: {label}: context overflow on the shared prompt "
+                  "alone; start the server with a larger context or remove "
+                  "files from the shared context.", file=sys.stderr)
+        else:
+            print(f"ERROR: {label} request failed.", file=sys.stderr)
+        sys.exit(1)
+
     def dump_summary(answer):
         header = (
             f"# llama.cpp Changes Summary\n"
@@ -552,97 +700,249 @@ def main():
         output_path.write_text(header + answer, encoding="utf-8")
         print(f"Written to {output_path}")
 
-    # --- Pass 1 (optional): select interesting PR numbers by title alone ---
-    pr_section = ""
-    select_prompt = select_reply = None
-    if args.skip_pr_pass:
-        print("Skipping PR description pass (--skip-pr-pass).")
+    # --- Step 3: parse the filtered list -------------------------------------
+    shared_prompt = (work_dir / "prompt_shared.txt").read_text(
+        encoding="utf-8").strip()
+    def task_context(prompt_file):
+        """Shared setup prompt as prefix to one task prompt."""
+        task = (work_dir / prompt_file).read_text(encoding="utf-8").strip()
+        return build_context(f"{shared_prompt}\n\n{task}")
+
+    triage_context = task_context("prompt_triage.txt")
+    recheck_context = task_context("prompt_pr_recheck.txt")
+
+    raw_filtered = filtered_file.read_text(encoding="utf-8")
+    entries = parse_filtered_commits(raw_filtered)
+    # Verbatim entries for rendering, keyed by short hash
+    raw_by_hash = {}
+    for chunk in raw_filtered.split("\n---"):
+        e = parse_commit_entry(chunk)
+        if e:
+            raw_by_hash[e["hash"]] = chunk.strip()
+
+    # Split: short commits skip triage entirely (PR fetched immediately),
+    # everything else goes through the per-commit triage request.
+    fast_path = [e for e in entries if is_short_commit(e) and e["prs"]]
+    triage_queue = [e for e in entries if not (is_short_commit(e) and e["prs"])]
+    print(f"\nFast path (short body, PR fetched directly): {len(fast_path)} commit(s)")
+    print(f"Triage queue: {len(triage_queue)} commit(s)")
+
+    # PR body bookkeeping shared by fast path, recheck and final summary.
+    cache = load_pr_cache(PR_CACHE_PATH)
+    failures = {}
+    bodies = {}   # num_str -> cache entry (all PR bodies available this run)
+
+    def fetch_bodies(pr_nums, label):
+        """Fetch PR bodies for *pr_nums* via GitHub (LRU cache first) and add
+        the results to the run-wide *bodies* map."""
+        nonlocal bodies
+        n_new = 0
+        for num in pr_nums:
+            if num in bodies:
+                continue
+            _, entry, source = fetch_pr_body(num, PR_CACHE_PATH, cache, failures)
+            if entry:
+                bodies[num] = entry
+                if source == "fetched":
+                    n_new += 1
+        if n_new:
+            save_pr_cache(cache, PR_CACHE_PATH)
+        print(f"  PR descriptions ({label}): {len(bodies)} available, "
+              f"failures: {len(failures)}")
+
+    # Fast path: fetch the PR bodies right away; the verdict request happens
+    # in step 5 together with the NEEDS_PR commits (single request each).
+    fetched = 0   # PR bodies fetched/found this run, capped by --max-prs
+    fast_prs = [n for e in fast_path for n in e["prs"] if n not in bodies]
+    # Cap the number of PR bodies fetched this run, cuda-titled first.
+    def cuda_rank(n):
+        return 0 if any("cuda" in e["title"].lower() and n in e["prs"]
+                        for e in fast_path) else 1
+    fast_prs.sort(key=lambda n: (cuda_rank(n), int(n)))
+    fast_prs = fast_prs[:max(0, args.max_prs - fetched)]
+    fetched += len(fast_prs)
+    over_cap = []
+    if fast_prs:
+        print(f"Fast-path PRs: {', '.join('#' + n for n in fast_prs)}")
+        fetch_bodies(fast_prs, "fast-path")
+
+    # --- Step 4: per-commit triage (one request per commit) ------------------
+    print(f"\nTriage pass: one request per commit "
+          f"({len(triage_queue)} commits, SKIP / TAKE / NEEDS_PR):")
+    decisions = {}   # hash -> dict(decision, pr, raw)
+
+    for e in triage_queue:
+        label = f"triage {e['hash']}"
+        reply = ask(triage_context,
+                    "===== COMMIT ENTRY =====\n\n" + raw_by_hash[e["hash"]]
+                    + "\n\n===== END COMMIT =====", label)
+        dec, pr, reason = parse_triage_response(reply)
+        note = ""
+        if dec == "ERROR":
+            # Unparsable answer - do not lose the commit; count it as TAKE.
+            dec, pr, reason = "TAKE", None, None
+            note = " (unparsable -> TAKE)"
+        elif dec == "NEEDS_PR":
+            if not pr:
+                # No number in the answer: use the single PR of this commit.
+                pr = e["prs"][0] if len(e["prs"]) == 1 else None
+            if not pr or pr not in e["prs"]:
+                # No (usable) PR number in the commit entry at all.
+                note = " (no PR -> TAKE)"
+                dec, pr, reason = "TAKE", None, None
+        decisions[e["hash"]] = {
+            "decision": dec, "pr": pr,
+            "title": e["title"],
+            "raw": raw_by_hash[e["hash"]],
+            "reason": reason,
+        }
+        suffix = f" #{pr}" if (dec == "NEEDS_PR" and pr) else ""
+        shown = (reason[:60] if dec == "SKIP" and reason else "") or suffix
+        if note:
+            shown = (shown + note).rstrip()
+        print(f"{dec}{(' ' + shown) if shown else ''}  {e['hash']} - {e['title']}")
+
+    # --- Step 4b: prefetch PR bodies for everything still relevant ----------
+    # Whatever the triage kept (NEEDS_PR + TAKE) and whatever the fast path
+    # did not cover: fetch the bodies now, while the budget lasts, so the
+    # verdict pass sees them and the final summary keeps them. NEEDS_PR
+    # commits are fetched first (they drive the verdict pass); TAKE commits
+    # only enrich the final summary's PR section.
+    if args.max_prs > 0:
+        budget = max(0, args.max_prs - fetched)
+
+        # Candidate PRs: keep NEEDS_PR first (they drive the verdict pass),
+        # then cuda-titled commits, then everything else.
+        want = set()
+        for h, d in decisions.items():
+            if d["decision"] in ("NEEDS_PR", "TAKE") and d["pr"]:
+                want.add(d["pr"])
+        ranked = sorted(
+            want,
+            key=lambda n: (
+                0 if any(decisions[h]["decision"] == "NEEDS_PR" and decisions[h]["pr"] == n
+                         for h in decisions) else 1,
+                0 if any(decisions[h]["title"].lower().startswith("cuda")
+                         and decisions[h]["pr"] == n for h in decisions) else 1,
+                int(n)))
+        want = set(ranked[:budget])
+        dropped = [n for n in ranked if n not in want]
+
+        if want:
+            print(f"\nPrefetching {len(want)} PR description(s) for triaged "
+                  "commits (NEEDS_PR first, then cuda):")
+            fetch_bodies(sorted(want, key=int), "post-triage prefetch")
+
+        # NEEDS_PR commits without a fetched body fall back to plain TAKE.
+        for h, d in decisions.items():
+            if d["decision"] == "NEEDS_PR" and d["pr"] not in want:
+                d["decision"] = "TAKE"
+                d["pr"] = None
+                d["reason"] = None
+
+        # PRs that exceeded the fetch budget and were never requested.
+        over_cap = dropped
+    if over_cap:
+        print(f"  NOTE: {len(over_cap)} PR(s) not fetched (--max-prs "
+              f"{args.max_prs}): {', '.join('#' + n for n in over_cap)}")
+
+    # --- Step 5: verdict requests for PR-backed commits ----------------------
+    # One request per commit that has a fetched PR body: the fast-path commits
+    # (never triaged) and the NEEDS_PR commits (re-judged with the PR body).
+    # The model only answers TAKE / SKIP here; reasoning is left to the
+    # final summary.
+    verdict_commits = []
+    for e in fast_path:
+        # A PR was fetched for this commit (fast_prs may have been capped)
+        if any(n in bodies for n in e["prs"]):
+            verdict_commits.append((e, next(n for n in e["prs"] if n in bodies)))
+    for h, d in decisions.items():
+        if d["decision"] == "NEEDS_PR" and d["pr"] in bodies:
+            e = next(c for c in entries if c["hash"] == h)
+            verdict_commits.append((e, d["pr"]))
+
+    if verdict_commits:
+        print(f"\nVerdict pass: {len(verdict_commits)} PR-backed commit(s) "
+              "(one request each, TAKE / SKIP):")
+    for e, num in verdict_commits:
+        label = f"pr {e['hash']}"
+        pr_entry = bodies[num]
+        pr_text = (f"===== PR #{num} DESCRIPTION =====\n"
+                   f"Title: {pr_entry['title']}  [{pr_entry['state']}]\n"
+                   f"{pr_entry['body']}\n===== END PR DESCRIPTION =====")
+        question = (f"===== COMMIT ENTRY =====\n\n{raw_by_hash[e['hash']]}\n\n"
+                    "===== END COMMIT =====\n\n" + pr_text + "\n\n"
+                    "Answer with exactly one line: TAKE or SKIP "
+                    "(TAKE = worth including in the summary).")
+        reply = ask(recheck_context, question, label)
+        dec, _, reason = parse_triage_response(reply)
+        note = ""
+        if dec == "ERROR":
+            dec, reason = "TAKE", None
+            note = " (unparsable -> TAKE)"
+        decisions[e["hash"]] = {
+            "decision": dec, "pr": num,
+            "title": e["title"],
+            "raw": raw_by_hash[e["hash"]],
+            "reason": reason,
+        }
+        shown = (reason[:60] if dec == "SKIP" and reason else "") or note
+        print(f"{dec}{(' ' + shown) if shown else ''}  #{num}  "
+              f"{e['hash']} - {e['title']}")
+
+    # Anything still undecided (PR fetch failed, PR dropped by --max-prs or
+    # triage stuck on NEEDS_PR): fall back to TAKE so commits are not lost,
+    # but note that no PR body was available for them.
+    for h, d in decisions.items():
+        if d["decision"] not in ("SKIP", "TAKE"):
+            print(f"TAKE (no PR body)  {h} - {d['title']}")
+            d["decision"] = "TAKE"
+            d["pr"] = None
+        d.setdefault("reason", None)
+
+    # --- Step 6: final summary (single request) ------------------------------
+    taken = [d for d in decisions.values() if d["decision"] == "TAKE"]
+    if not taken:
+        summary_body = ("No commit was selected as relevant for my setup in "
+                        "this run (all triaged as SKIP).")
     else:
-        select_path = work_dir / "prompt_pr_select.txt"
-        if not select_path.exists():
-            print(f"ERROR: missing file {select_path}", file=sys.stderr)
-            sys.exit(1)
-        select_prompt = build_context(
-            [select_path.read_text(encoding="utf-8").strip()])
-        print(f"Pass 1 prompt size: {len(select_prompt) / 1024:.1f} KB")
-        select_reply, _ = query_server_messages(
-            server_url, model, [{"role": "user", "content": select_prompt}],
-            max_tokens=1024, label="pass 1")
-        if select_reply is None:
-            print("ERROR: pass 1 request failed.", file=sys.stderr)
-            sys.exit(1)
-
-        # Hallucination guard: only keep numbers the model actually saw in
-        # the filtered commit list, then cap to --max-prs. On top of that,
-        # short commits are marked programmatically (see auto_mark_prs).
-        filtered_text = filtered_file.read_text(encoding="utf-8")
-        valid = set(extract_pr_numbers(filtered_text))
-        chosen = [n for n in select_pr_numbers(select_reply)
-                  if n in valid][:args.max_prs]
-        for n in auto_mark_prs(filtered_text):
-            if n in valid and n not in chosen:
-                chosen.append(n)
-        chosen.sort(key=int)
-        print(f"Selected PR numbers: {chosen if chosen else 'NONE'}")
-
-        if chosen:
-            # Fetch PR bodies (GitHub + on-disk LRU cache)
-            cache = load_pr_cache(PR_CACHE_PATH)
-            failures = {}
-            dirty = False
-            bodies = {}
-            n_fetched = n_cached = 0
-            for num in chosen:
-                body, entry, source = fetch_pr_body(num, PR_CACHE_PATH, cache, failures)
-                if entry:
-                    bodies[num] = entry
-                    if source == "fetched":
-                        n_fetched += 1
-                        dirty = True
-                    else:
-                        n_cached += 1
-                if len(failures) >= 2:
-                    print(f"Stopping after {len(failures)} fetch failures; "
-                          "skipping remaining PRs.")
-                    break
-            if dirty:
-                save_pr_cache(cache, PR_CACHE_PATH)
-            pr_section = build_pr_section(bodies, failures)
-            print(f"PR descriptions: {n_fetched} fetched, {n_cached} from "
-                  f"cache, {len(failures)} failed")
-
-    # --- Pass 2 / final summary ---
-    if args.skip_pr_pass or not pr_section:
-        # Single-request flow: prompt only, nothing extra appended.
-        prompt_content = build_context([prompt_text])
-        print(f"Prompt size: {len(prompt_content) / 1024:.1f} KB")
-        text, data = query_server_messages(
-            server_url, model, [{"role": "user", "content": prompt_content}],
-            label="summarizer")
-        if text is None:
-            print("ERROR: summarizer request failed.", file=sys.stderr)
-            sys.exit(1)
-    else:
-        # Pass 2 is a second message in the SAME chat chain so the server
-        # reuses the pass-1 prompt cache. The new message only carries
-        # prompt.txt + the PR descriptions.
-        chain = [
-            {"role": "user", "content": select_prompt},
-            {"role": "assistant", "content": select_reply},
-            {"role": "user", "content": "# Summary task\n\n" + pr_section.strip()
-             + "\n\n" + prompt_text},
+        summary_task = (work_dir / "prompt_summary.txt").read_text(
+            encoding="utf-8").strip()
+        summary_context = build_context(
+            f"{shared_prompt}\n\n{summary_task}")
+        commit_blocks = [
+            "===== COMMIT ENTRY =====\n\n" + d["raw"] + "\n===== END COMMIT ====="
+            for d in taken
         ]
-        print(f"Pass 2 request: chained ({len(chain)} messages)")
-        text, data = query_server_messages(
-            server_url, model, chain, label="pass 2")
-        if text is None:
-            print("ERROR: pass 2 request failed.", file=sys.stderr)
-            sys.exit(1)
+        pr_nums = sorted({d["pr"] for d in taken if d["pr"] and d["pr"] in bodies},
+                         key=int)
+        pr_section = ""
+        if pr_nums:
+            pr_section = build_pr_section({n: bodies[n] for n in pr_nums})
+        taken_prs = {d["pr"] for d in taken if d["pr"]}
+        dropped = taken_prs - set(pr_nums)
+        if dropped:
+            print(f"  WARN: PR bodies missing for kept commits: "
+                  f"{', '.join('#' + n for n in sorted(dropped))}")
+        print(f"\nFinal summary: one request with {len(taken)} commit(s) "
+              f"and {len(pr_nums)} PR description(s)...")
+        question = "\n\n".join(
+            commit_blocks + ([pr_section] if pr_section else []))
+        reply = ask(summary_context, question, "summarizer", max_tokens=8192)
+        summary_body = reply
 
-    dump_summary(text)
-    usage = data.get("usage", {})
-    print(f"Done. Tokens: {usage.get('prompt_tokens', '?')} prompt / "
-          f"{usage.get('completion_tokens', '?')} completion")
+    # Appendix: every skipped commit (hash + title with inline PR links + reason).
+    skipped = sorted(
+        ((h, d["title"], parse_commit_entry(d["raw"])["prs"], d)
+         for h, d in decisions.items() if d["decision"] == "SKIP"),
+        key=lambda t: t[0])
+    if skipped:
+        print(f"\nSkipped commits: {len(skipped)} (listed at the bottom of "
+              "the summary)")
+        summary_body = summary_body.rstrip() + "\n\n" + build_skipped_section(skipped)
+
+    dump_summary(summary_body)
+    print("Done.")
 
 
 if __name__ == "__main__":

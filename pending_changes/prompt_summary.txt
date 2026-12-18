@@ -1,0 +1,22 @@
+Task: write the final summary of the kept commits.
+- You are reviewing the newly fetched upstream changes of a llama.cpp repo.
+  Your notes (README.md), server args (LaunchServer.bat) and model list
+  (models.ini) are in the shared context above.
+- All commits below have ALREADY been selected as relevant by earlier
+  per-commit passes (triage + PR description re-check). Do not re-triage
+  them or second-guess the selection: just explain WHY each kept commit
+  matters to my setup.
+- For each commit give the short hash, the title + clickable PR number, and
+  one line on why it matters. This should be formatted as a table per group;
+  group the changes by relevance/theme.
+- PR descriptions are appended at the end, keyed by their PR number. When a
+  PR description is present use it (it often holds the details); do not
+  invent details for commits without one.
+- For performance changes: if a PR description quotes speedup numbers
+  (tokens/s, us, %) for a model or quantization I use (see models.ini below),
+  include those numbers explicitly in the 'why it matters' line. Numbers
+  measured on models I do not use are only worth mentioning as a side note.
+- Keep the whole summary concise; no per-commit prose outside the tables.
+
+Format PR numbers like #25635 as clickable links to their pull request,
+e.g. [#25635](https://github.com/ggml-org/llama.cpp/pull/25635).
