@@ -8,6 +8,7 @@
 | Gemma4-12B | 131072 | q8_0 | q8_0 | 512 | yes | MTP | 9.94 GiB |
 | Gemma4-26B-A4B | 131072 | q8_0 | q8_0 | 512 | yes | MTP | 18.16 GiB |
 | Gemma4-31B | 25000 | q8_0 | q8_0 | 512 | yes | MTP | 21.11 GiB |
+| Muse-Glimmer-1.5 | 131072 | f16 | f16 | 512 | no | DFlash2 | 19.61 GiB |
 | Muse-Glimmer-30B | 131072 | f16 | f16 | 512 | no | DFlash | 20.25 GiB |
 | Qwen3.6-35B-A3B | 131072 | q8_0 | q8_0 | 512 | no | MTP | 20.07 GiB |
 

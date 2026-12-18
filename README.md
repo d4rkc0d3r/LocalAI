@@ -193,6 +193,8 @@ switch inkling top-k to 64. disabled top-k is what made probabilistic spec decod
 love me some free vram to download: [#34202](https://github.com/ggml-org/llama.cpp/pull/34202)  
 see [vram.md](vram.md) for change numbers
 
+Muse Glimmer 1.5 is out and it has crazy good benchmark scores. also first party int4 QAD gguf that nicely fits in 20gb vram like with 1.0
+
 ### KV Cache Quant
 * https://www.reddit.com/r/LocalLLaMA/comments/1mhlj69/whats_the_verdict_on_using_quantized_kv_cache/n71q12e/
 * https://www.reddit.com/r/LocalLLaMA/comments/1tp9d1w/kv_cache_quant_benchmarks_q5_q6_are_underrated/
