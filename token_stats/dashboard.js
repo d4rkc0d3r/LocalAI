@@ -588,17 +588,21 @@ function render() {
 
     models = records.map(r => r.model);
     const uniq = [...new Set(models)];
-  modelColor = {};
-  uniq.forEach((m, i) => modelColor[m] = colorFor(i));
 
   const recs = filterByRange(range);
-  // only models with at least one request in the selected range (colors stay
-  // stable across ranges — they are assigned from the full dataset above)
-  // further drop models below the Min requests threshold
+  // only models with at least one request in the selected range,
+  // then drop models below the Min requests threshold
   const minReq = Math.max(1, parseInt(document.getElementById("minReqSel").value, 10) || 0);
   const reqCount = {};
   for (const r of recs) reqCount[r.model] = (reqCount[r.model] || 0) + 1;
   models = uniq.filter(m => (reqCount[m] || 0) >= minReq);
+
+  // assign colors after the min-requests filtering: the models that survive
+  // the filter get consecutive palette slots, so no palette entries are
+  // wasted on models that are filtered out
+  modelColor = {};
+  models.forEach((m, i) => modelColor[m] = colorFor(i));
+
   const bucketList = bucketListForRange(range);
 
   // filtered records: only in-range, above-threshold models — everything downstream
