@@ -20,3 +20,8 @@ Task: write the final summary of the kept commits.
 
 Format PR numbers like #25635 as clickable links to their pull request,
 e.g. [#25635](https://github.com/ggml-org/llama.cpp/pull/25635).
+
+Formatting example:
+| Hash | Commit | Why it matters |
+| :--- | :--- | :--- |
+| `d2413cefa` | CUDA: group the Q heads for the indexed bias in the mma FA kernel [#33995](https://github.com/ggml-org/llama.cpp/pull/33995) | On Turing+ the mma FA kernel now groups GQA-3 Q heads instead of running ncols2=1 — pp2048@32k depth **+24.4%** (3882→4831 t/s), pp4096 **+5.9%**, pp512 **+4.5%** (measured on a 5090, your 4090 sm_89 takes the same path); single-sequence decode is unchanged (vec kernel) and peak VRAM is flat. |

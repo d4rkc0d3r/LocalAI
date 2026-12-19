@@ -8,6 +8,8 @@ Setup:
 - Hardware: single RTX 4090 24GB, ~20GB usable VRAM, 32GB RAM.
 - Models/flags I actually use: CUDA backend, MTP, DFlash, KV cache quant, large context, single parallel slot.
 - Ignore changes for backends, models or features I do not use (Metal, SYCL, OpenCL, Hexagon, WebGPU, CI, NVFP4, version bump, ...).
+- Even small perf bumps / vram savings for models I use are interesting to me.
+- Dont skip thing because I dont "use" the quant. Quant names in models are just the most common one and can contain almost all other types too.
 
 Model architecture hints:
 - indexed bias in FA -> inkling 2 mini
