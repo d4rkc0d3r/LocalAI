@@ -14,10 +14,19 @@ Steps:
      regardless of model triage (cuda-titled with <10 body lines, or any
      surviving commit with <5 body lines) get their PR body fetched right
      away from the commit number in the list; no triage round.
-  4. Triage pass (per commit): one request per remaining commit. The shared
-     setup context is sent first (identical prefix for every request, so the
-     server can reuse its prompt cache), the commit entry last. The model
-     answers exactly one of:
+  4. Triage pass (per commit): one request per remaining commit. Every LLM
+     request in the whole workflow is built from ONE shared message prefix:
+       user:      <shared setup context>   - byte-identical in every request
+       assistant: "OK."                    - fixed ack (cache boundary)
+       user:      <task instructions>      - fixed per pass (triage / recheck /
+                                             summary) and identical for all
+                                             requests within a pass
+       assistant: "OK."                    - fixed ack (cache boundary)
+       user:      <pass data>              - commit entry(ies), PR descriptions
+     The llama.cpp server matches the prompt cache by longest common prefix,
+     so switching between the triage / PR-recheck / final-summary passes only
+     changes the LAST message and the cached prefix stays hot.
+     The model answers exactly one of:
        SKIP          - not interesting for my setup
        TAKE          - include in the final summary
        NEEDS_PR      - interesting, but judge again with the PR description
@@ -65,6 +74,7 @@ Options:
     --debug        Log every LLM request and its response to the console
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -85,6 +95,10 @@ PR_CACHE_MAX = 1000          # max cached PR bodies, LRU-evicted
 DEFAULT_MAX_PRS = 30         # max PR bodies to fetch per run
 CUDA_LINE_LIMIT = 10         # cuda-titled commits: fetch PR body below this many body lines
 BODY_LINE_LIMIT = 5          # any surviving commit: fetch PR body below this many lines
+# Fixed ack answer used as the filler assistant message between the cacheable
+# blocks. Identical in EVERY request of the run, so the rendered prompt keeps
+# a byte-identical prefix between the triage / recheck / summary passes.
+OK_REPLY = "OK."
 
 def run_git(cwd, args):
     """Run a git command and return its stdout. Raises RuntimeError on failure."""
@@ -464,12 +478,12 @@ def build_skipped_section(skipped):
     inline-replaced by a clickable PR link) + short reason."""
     lines = ["## Skipped commits", "",
              "Commits judged not relevant to this setup:", "",
-             "| Commit | Reason for skipping |",
-             "| --- | --- |"]
+             "| Hash | Commit | Reason for skipping |",
+             "| :--- | :--- | :--- |"]
     for h, title, prs, d in skipped:
-        commit = f"`{h}` {inline_pr_links(title, prs)}"
+        commit = inline_pr_links(title, prs)
         reason = d['reason'] or "not stated"
-        lines.append(f"| {commit} | {reason} |")
+        lines.append(f"| `{h}` | {commit} | {reason} |")
     return "\n".join(lines) + "\n"
 
 
@@ -660,20 +674,27 @@ def main():
             parts.append(server_help)
         return "\n".join(parts)
 
-    def ask(shared_prompt, question_block, label, max_tokens=1024):
+    def ask(task, question_block, label, max_tokens=1024):
         """Send one chat request and abort the script on failure (the
         per-commit passes rely on their answers; a half-run summary is worse
         than none).
 
-        Message layout, identical prefix on top so the server's prompt cache
-        hits on every per-commit request:
-          user:      <shared prompt: task prompt + setup files + --help>
-          assistant: "OK."   <- cache boundary
-          user:      <question: commit entry, optional PR description, ...>
+        Message layout - the first four messages are byte-identical in EVERY
+        request of the run, independent of the pass, so the server's prompt
+        cache keeps hitting even when the workflow switches between the
+        triage / PR-recheck / final-summary passes; only the last message
+        (the pass data) differs:
+          user:      <base prompt: shared setup context + files + --help>
+          assistant: "OK."   <- cache boundary (fixed ack)
+          user:      <task instructions of this pass>
+          assistant: "OK."   <- cache boundary (fixed ack)
+          user:      <pass data: commit entry(ies), PR descriptions, ...>
         """
         msgs = [
-            {"role": "user", "content": shared_prompt},
-            {"role": "assistant", "content": "OK."},
+            {"role": "user", "content": base_prompt},
+            {"role": "assistant", "content": OK_REPLY},
+            {"role": "user", "content": task},
+            {"role": "assistant", "content": OK_REPLY},
             {"role": "user", "content": question_block},
         ]
         text, data = query_server_messages(
@@ -703,13 +724,26 @@ def main():
     # --- Step 3: parse the filtered list -------------------------------------
     shared_prompt = (work_dir / "prompt_shared.txt").read_text(
         encoding="utf-8").strip()
-    def task_context(prompt_file):
-        """Shared setup prompt as prefix to one task prompt."""
-        task = (work_dir / prompt_file).read_text(encoding="utf-8").strip()
-        return build_context(f"{shared_prompt}\n\n{task}")
+    # ONE shared base prompt for the whole run (setup context + setup files +
+    # --help), byte-identical in every request of every pass. The per-pass
+    # task prompts are NOT glued onto it: they travel in their own message,
+    # after the base prompt (see ask()), so the cached prefix survives every
+    # pass switch.
+    base_prompt = build_context(shared_prompt)
+    print(f"Shared base prompt: {len(base_prompt)} chars, "
+          f"hash {hashlib.sha1(base_prompt.encode('utf-8')).hexdigest()[:8]}")
 
-    triage_context = task_context("prompt_triage.txt")
-    recheck_context = task_context("prompt_pr_recheck.txt")
+    def task_block(prompt_file):
+        """Per-pass instruction block: identical for every request of one
+        pass, fixed string per pass. Sent as its own user message after the
+        shared base prompt, not merged into it - the server's prompt cache
+        matches by longest common prefix, so only the last message may differ
+        between passes."""
+        return (work_dir / prompt_file).read_text(encoding="utf-8").strip()
+
+    triage_task = task_block("prompt_triage.txt")
+    recheck_task = task_block("prompt_pr_recheck.txt")
+    summary_task = task_block("prompt_summary.txt")
 
     raw_filtered = filtered_file.read_text(encoding="utf-8")
     entries = parse_filtered_commits(raw_filtered)
@@ -773,7 +807,7 @@ def main():
 
     for e in triage_queue:
         label = f"triage {e['hash']}"
-        reply = ask(triage_context,
+        reply = ask(triage_task,
                     "===== COMMIT ENTRY =====\n\n" + raw_by_hash[e["hash"]]
                     + "\n\n===== END COMMIT =====", label)
         dec, pr, reason = parse_triage_response(reply)
@@ -862,10 +896,10 @@ def main():
             verdict_commits.append((e, d["pr"]))
 
     if verdict_commits:
-        print(f"\nVerdict pass: {len(verdict_commits)} PR-backed commit(s) "
+        print(f"\nRecheck pass: {len(verdict_commits)} PR-backed commit(s) "
               "(one request each, TAKE / SKIP):")
     for e, num in verdict_commits:
-        label = f"pr {e['hash']}"
+        label = f"recheck {e['hash']}"
         pr_entry = bodies[num]
         pr_text = (f"===== PR #{num} DESCRIPTION =====\n"
                    f"Title: {pr_entry['title']}  [{pr_entry['state']}]\n"
@@ -874,12 +908,16 @@ def main():
                     "===== END COMMIT =====\n\n" + pr_text + "\n\n"
                     "Answer with exactly one line: TAKE or SKIP "
                     "(TAKE = worth including in the summary).")
-        reply = ask(recheck_context, question, label)
+        reply = ask(recheck_task, question, label)
         dec, _, reason = parse_triage_response(reply)
         note = ""
         if dec == "ERROR":
             dec, reason = "TAKE", None
             note = " (unparsable -> TAKE)"
+        elif dec == "NEEDS_PR":
+            # No further PR round after this one: demote to TAKE.
+            dec, reason = "TAKE", None
+            note = " (NEEDS_PR -> TAKE)"
         decisions[e["hash"]] = {
             "decision": dec, "pr": num,
             "title": e["title"],
@@ -906,10 +944,8 @@ def main():
         summary_body = ("No commit was selected as relevant for my setup in "
                         "this run (all triaged as SKIP).")
     else:
-        summary_task = (work_dir / "prompt_summary.txt").read_text(
-            encoding="utf-8").strip()
-        summary_context = build_context(
-            f"{shared_prompt}\n\n{summary_task}")
+        # summary_task is already the standalone task block built next to the
+        # other task blocks (shared base prompt stays untouched -> cache hit).
         commit_blocks = [
             "===== COMMIT ENTRY =====\n\n" + d["raw"] + "\n===== END COMMIT ====="
             for d in taken
@@ -928,7 +964,7 @@ def main():
               f"and {len(pr_nums)} PR description(s)...")
         question = "\n\n".join(
             commit_blocks + ([pr_section] if pr_section else []))
-        reply = ask(summary_context, question, "summarizer", max_tokens=8192)
+        reply = ask(summary_task, question, "summarizer", max_tokens=8192)
         summary_body = reply
 
     # Appendix: every skipped commit (hash + title with inline PR links + reason).
