@@ -4,7 +4,7 @@
 | Qwen3.8-27B-medium | 131072 | q8_0 | q8_0 | 512 | no | MTP | 19.79 GiB |
 | Qwen3.8-27B-fast | 131072 | q8_0 | q5_1 | 512 | no | DFlash2 | 19.69 GiB |
 | Qwen3.8-27B-vision | 131072 | q5_1 | q5_1 | 512 | yes | MTP | 19.65 GiB |
-| Inkling-2-Mini-medium | 131072 | q8_0 | q8_0 | 512 | yes | DSpark | 18.42 GiB |
+| Inkling-2-Mini-medium | 131072 | q8_0 | q8_0 | 512 | yes | DSpark | 18.74 GiB |
 | Gemma4-12B | 131072 | q8_0 | q8_0 | 512 | yes | MTP | 9.94 GiB |
 | Gemma4-26B-A4B | 131072 | q8_0 | q8_0 | 512 | yes | MTP | 18.16 GiB |
 | Gemma4-31B | 25000 | q8_0 | q8_0 | 512 | yes | MTP | 21.11 GiB |
