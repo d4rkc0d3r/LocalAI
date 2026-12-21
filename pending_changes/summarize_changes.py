@@ -674,7 +674,7 @@ def main():
             parts.append(server_help)
         return "\n".join(parts)
 
-    def ask(task, question_block, label, max_tokens=1024):
+    def ask(task, question_block, label, max_tokens=4096):
         """Send one chat request and abort the script on failure (the
         per-commit passes rely on their answers; a half-run summary is worse
         than none).
@@ -964,7 +964,7 @@ def main():
               f"and {len(pr_nums)} PR description(s)...")
         question = "\n\n".join(
             commit_blocks + ([pr_section] if pr_section else []))
-        reply = ask(summary_task, question, "summarizer", max_tokens=8192)
+        reply = ask(summary_task, question, "summarizer", max_tokens=32768)
         summary_body = reply
 
     # Appendix: every skipped commit (hash + title with inline PR links + reason).
