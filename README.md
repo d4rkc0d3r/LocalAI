@@ -52,8 +52,8 @@ then add the following:
   "apiType": "chat-completions",
   "models": [
     {
-      "id": "Qwen3.8-27B-medium",
-      "name": "Qwen3.8 27B (medium)",
+      "id": "Qwen4-35B-A3B",
+      "name": "Qwen4-35B-A3B",
       "url": "http://localhost:8000/v1/chat/completions",
       "toolCalling": true,
       "vision": false,
@@ -61,19 +61,12 @@ then add the following:
       "maxOutputTokens": 31072,
       "modelOptions": {
         "temperature": null
-      }
-    },
-    {
-      "id": "Gemma4-26B-A4B",
-      "name": "Gemma4 26B",
-      "url": "http://localhost:8000/v1/chat/completions",
-      "toolCalling": true,
-      "vision": true,
-      "contextWindow": 131072,
-      "maxOutputTokens": 31072,
-      "modelOptions": {
-        "temperature": null
-      }
+      },
+      "supportsReasoningEffort": [
+        "xhigh",
+        "high",
+        "low"
+      ]
     }
   ]
 }
