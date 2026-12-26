@@ -44,7 +44,7 @@ let selectedModel = null;
 // suffixes are pooled together under their shared base name (e.g.
 // "X-xhigh" + "X-high" + "X-medium" + "X-low" + "X-vision" -> "X").
 // Off = raw names, one entry per variant.
-let groupModels = false;
+let groupModels = true;
 const GROUP_SUFFIX_RE = /-(xhigh|high|medium|low|vision|fast)$/;
 function modelKey(name) { return GROUP_SUFFIX_RE.test(name) ? name.replace(GROUP_SUFFIX_RE, "") : name; }
 
